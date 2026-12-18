@@ -78,6 +78,14 @@ fn parse_dir_id(name: &str) -> Option<u64> {
     digits.parse::<u64>().ok()
 }
 
+/// Stricter than the legacy downloaded-id scan: don't treat arbitrary folders
+/// starting with digits (or ids overlapping provider bits) as downloads.
+pub(crate) fn download_id(name: &str) -> Option<u64> {
+    let id = parse_dir_id(name)?;
+    let suffix = name.strip_prefix(&download_dir_name(id))?;
+    (suffix.is_empty() || suffix.starts_with('_')).then_some(id)
+}
+
 /// Migrate an illust's download directory from the legacy `{id}_{title}` name
 /// to `{id}`, returning the directory that actually holds the images.
 ///
@@ -290,6 +298,16 @@ fn dir_has_images(dir: &Path) -> bool {
     image_file_count(dir) > 0
 }
 
+fn image_extension(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("jpg")
+            || ext.eq_ignore_ascii_case("jpeg")
+            || ext.eq_ignore_ascii_case("png")
+            || ext.eq_ignore_ascii_case("gif")
+            || ext.eq_ignore_ascii_case("webp")
+    })
+}
+
 /// Count image files (by extension) in a directory.
 fn image_file_count(dir: &Path) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -298,18 +316,69 @@ fn image_file_count(dir: &Path) -> usize {
     entries
         .flatten()
         .filter(|e| {
-            e.path().is_file()
-                && e.path()
-                    .extension()
-                    .map(|ext| {
-                        ext.eq_ignore_ascii_case("jpg")
-                            || ext.eq_ignore_ascii_case("jpeg")
-                            || ext.eq_ignore_ascii_case("png")
-                            || ext.eq_ignore_ascii_case("gif")
-                    })
-                    .unwrap_or(false)
+            let path = e.path();
+            image_extension(&path) && path.is_file()
         })
         .count()
+}
+
+fn page_number(path: &Path, id: u64) -> Option<usize> {
+    let stem = path.file_stem()?.to_str()?;
+    let number = match stem.split_once("_p") {
+        Some((prefix, page)) if prefix.parse::<u64>().ok()? == id => page,
+        _ => stem,
+    };
+    let page = number.parse::<usize>().ok()?;
+    (page != usize::MAX && !number.starts_with('+')).then_some(page)
+}
+
+/// Enumerate a download in one directory pass without migrating, opening
+/// symlinks, or assuming that page numbers are contiguous.
+pub(crate) fn download_pages(
+    dir: &Path,
+    id: u64,
+) -> std::io::Result<std::collections::BTreeMap<usize, PathBuf>> {
+    let mut pages = std::collections::BTreeMap::<usize, PathBuf>::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !image_extension(&path) || !entry.file_type()?.is_file() {
+            continue;
+        }
+        let Some(page) = page_number(&path, id) else {
+            continue;
+        };
+        // Prefer modern numeric stems to legacy names, with stable ties
+        // when a download was replaced with a different file format.
+        let rank = |p: &Path| {
+            p.file_stem()
+                .is_some_and(|s| s.to_string_lossy().contains("_p"))
+        };
+        if pages
+            .get(&page)
+            .map_or(true, |old| (rank(&path), &path) < (rank(old), old))
+        {
+            pages.insert(page, path);
+        }
+    }
+    // `{id}.ext` is ambiguous with modern page N when id == N. It was
+    // only a legacy alias for page zero on single-image downloads.
+    if pages.len() == 1
+        && pages
+            .first_key_value()
+            .is_some_and(|(&page, path)| page != 0 && page as u64 == id && legacy_single(path, id))
+    {
+        let (_, path) = pages.pop_first().unwrap();
+        pages.insert(0, path);
+    }
+    Ok(pages)
+}
+
+fn legacy_single(path: &Path, id: u64) -> bool {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.parse::<u64>().ok())
+        == Some(id)
 }
 
 /// Locate the on-disk image file for `page` of `id` inside its download
@@ -322,11 +391,7 @@ pub fn find_page_file(dir: &Path, id: u64, page: usize) -> Option<PathBuf> {
         if !path.is_file() {
             continue;
         }
-        let stem = path.file_stem()?.to_string_lossy().to_string();
-        if stem == page.to_string()
-            || stem == format!("{id}_p{page}")
-            || (page == 0 && stem == id.to_string())
-        {
+        if page_number(&path, id) == Some(page) || (page == 0 && legacy_single(&path, id)) {
             return Some(path);
         }
     }

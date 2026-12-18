@@ -101,6 +101,14 @@ impl AppPaths {
         self.data_dir.join("library")
     }
 
+    pub fn models_dir(&self) -> PathBuf {
+        self.data_dir.join("models")
+    }
+
+    pub fn intelligence_dir(&self) -> PathBuf {
+        self.library_dir().join("local-search")
+    }
+
     pub fn bookmarks_file(&self) -> PathBuf {
         self.library_dir().join("bookmarks.json")
     }

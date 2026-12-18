@@ -30,6 +30,9 @@ pub fn view(state: &AppState) -> iced::Element<'_, Message> {
     // Resolved once per frame; borrowed by widgets that need theme-aware
     // text colors (their lifetimes are untied to the element).
     let theme = theme::theme(state);
+    if state.local.open {
+        return crate::widgets::local::view(state);
+    }
     if state.phase == AppPhase::Onboarding {
         log::trace!(
             "[view] rendering onboarding (step={:?})",
@@ -49,6 +52,18 @@ pub fn view(state: &AppState) -> iced::Element<'_, Message> {
         tab_button("Bookmarks", Tab::Bookmarks, state.active_tab),
         tab_button("Search", Tab::Search, state.active_tab),
         tab_button("Extra", Tab::Extra, state.active_tab),
+        crate::ui::button(
+            iced::widget::text(if state.local.busy() {
+                "Local…"
+            } else if state.local.error.is_some() {
+                "Local !"
+            } else {
+                "Local"
+            })
+            .size(14)
+        )
+        .on_press(Message::Local(crate::app::local::Action::Open))
+        .style(crate::ui::tab(false)),
         iced::widget::Space::new().width(iced::Length::Fill),
         theme_button(state.settings.theme),
         help_button(),

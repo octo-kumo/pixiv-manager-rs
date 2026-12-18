@@ -223,6 +223,35 @@ fn gallery_renders_fixture_illusts() {
 }
 
 #[test]
+fn local_search_does_not_change_or_submit_provider_search() {
+    use pixiv_manager::app::local::Action;
+    use pixiv_manager::app::update::update;
+    init_test_env();
+    let mut state = main_state();
+    state.active_tab = Tab::Search;
+    state.tabs.search.filters.search_text = "already typed".into();
+    let _ = update(&mut state, Message::Local(Action::Open));
+    let _ = update(&mut state, Message::Local(Action::Input("戴眼镜".into())));
+    let _ = update(
+        &mut state,
+        Message::Local(Action::Ranked(0, Err("stale search".into()))),
+    );
+    assert!(state.local.error.is_none());
+    let mut ui = simulator_with_size(view(&state));
+    ui.click("Set up Local AI").unwrap();
+    let messages: Vec<_> = ui.into_messages().collect();
+    for message in messages {
+        let _ = update(&mut state, message);
+    }
+    assert!(state.local.manage);
+    let _ = update(&mut state, Message::EscapePressed);
+    let _ = update(&mut state, Message::EscapePressed);
+    assert!(!state.local.open);
+    assert_eq!(state.tabs.search.filters.search_text, "already typed");
+    assert!(state.tabs.search.query.is_none());
+}
+
+#[test]
 fn gallery_click_emits_gallery_item_clicked() {
     init_test_env();
     let mut state = main_state();

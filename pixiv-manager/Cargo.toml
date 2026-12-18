@@ -33,13 +33,22 @@ iced = { workspace = true }
 rfd = "0.17"
 fast_image_resize = "6"
 open = "5"
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["time", "fs", "io-util", "signal"] }
 reqwest = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 clap = { workspace = true }
-image = { workspace = true }
+image = { workspace = true, features = ["webp", "bmp"] }
+# Optional at runtime: no build-time download or hard linkage to ONNX Runtime.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-23", "cuda", "directml", "openvino", "migraphx", "coreml", "half"] }
+tokenizers = { version = "=0.22.2", default-features = false, features = ["fancy-regex"] }
+half = "2"
+zip = { version = "6", default-features = false, features = ["deflate"] }
+postcard = { version = "1", features = ["use-std"] }
+fs2 = "0.4"
+csv = "1"
+libloading = "0.9"
 chrono = { workspace = true }
 lru = "0.19"
 sha2 = "0.11"
@@ -65,6 +74,7 @@ pprof = { version = "0.15", features = ["flamegraph"], optional = true }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
 ] }
 

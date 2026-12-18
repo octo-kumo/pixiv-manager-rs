@@ -151,7 +151,7 @@ pub fn gallery_item<'a>(
     // scroll-parallax reference viewport equal to the tile itself (zero
     // offset). `ClipViewport` clips the drawing but keeps the gallery's real
     // viewport for the parallax math.
-    crate::ui::button(crate::widgets::clip_viewport::ClipViewport::new(stack))
+    let tile = crate::ui::button(crate::widgets::clip_viewport::ClipViewport::new(stack))
         .on_press(Message::GalleryItemClicked(id))
         .clip(false)
         .padding(iced::Padding::ZERO)
@@ -160,6 +160,12 @@ pub fn gallery_item<'a>(
             ..Default::default()
         })
         .width(width)
-        .height(height)
-        .into()
+        .height(height);
+    if downloaded {
+        iced::widget::mouse_area(tile)
+            .on_right_press(Message::Local(crate::app::local::Action::InspectFirst(id)))
+            .into()
+    } else {
+        tile.into()
+    }
 }

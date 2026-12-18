@@ -10,6 +10,8 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Offline gallery search, indexing, and optional model management
+    Local(super::local::Local),
     /// Download bookmarked illusts (or a specific illust by id)
     Download {
         /// Optional illust ID to download a specific illust
@@ -116,6 +118,12 @@ pub async fn run() {
     };
 
     match command {
+        Command::Local(command) => {
+            if let Err(error) = super::local::run(command).await {
+                eprintln!("Local search: {error}");
+                std::process::exit(1);
+            }
+        }
         Command::Download { id } => download::run(id).await,
         Command::Search { query, json } => search::run(query, json).await,
         Command::Bookmarks { json } => bookmark::run_list(json).await,

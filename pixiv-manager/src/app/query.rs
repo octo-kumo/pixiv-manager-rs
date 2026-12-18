@@ -49,7 +49,7 @@ pub struct Range {
 }
 
 impl Range {
-    fn contains(&self, v: f64) -> bool {
+    pub(crate) fn contains(&self, v: f64) -> bool {
         let lo = match self.min {
             Some(m) if self.min_exclusive => v > m,
             Some(m) => v >= m,
@@ -459,6 +459,9 @@ fn parse_cond(name: &str, value: &str) -> Result<Option<Cond>, String> {
     let nv = normalize(value);
     let empty = || format!("{name}: needs a value");
     Ok(Some(match name {
+        "auto" | "character" | "semantic" | "similar" | "identity" => {
+            return Err(format!("{name}: use Local Search for this operator"));
+        }
         "user" | "author" | "artist" => {
             if nv.is_empty() {
                 return Err(empty());
@@ -1002,6 +1005,14 @@ mod tests {
             Query::parse("-order:views").tokens[0].kind
                 != Kind::Order(SortKey::Views, SortDirection::Down)
         );
+    }
+
+    #[test]
+    fn local_operators_never_become_pixiv_search_terms() {
+        let q = Query::parse(
+            r#"sky auto:rain -auto:hat character:miku semantic:"quiet night" similar:7 identity:8"#,
+        );
+        assert_eq!(q.server_terms(), "sky");
     }
 
     #[test]

@@ -150,24 +150,31 @@ fn write_inner(path: &Path, bytes: &[u8], visibility: Visibility) -> Result<(), 
         return Err(intact(source));
     }
 
+    let result = commit_staged(&tmp, path);
+    if matches!(result, Err(AtomicWriteError::Intact { .. })) {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
+}
+
+/// Publish a fully written, synced staging file beside its destination. Used for
+/// large verified downloads; the caller retains a resumable file on intact failure.
+pub fn commit_staged(tmp: &Path, path: &Path) -> Result<(), AtomicWriteError> {
     // Two replacements of the same destination at once make Windows fail with
     // ERROR_UNABLE_TO_REMOVE_REPLACED, so this step is serialised process-wide.
     let _replace = REPLACE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    match replace_file(&tmp, path) {
+    match replace_file(tmp, path) {
         ReplaceOutcome::Replaced => Ok(()),
-        ReplaceOutcome::SourceIntact(source) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(AtomicWriteError::Intact { source })
-        }
+        ReplaceOutcome::SourceIntact(source) => Err(AtomicWriteError::Intact { source }),
         ReplaceOutcome::Indeterminate(source) => {
             // The destination may have been destroyed by the failed replace;
             // try to establish it from the temp before giving up.
-            if !path.exists() && move_file(&tmp, path).is_ok() {
+            if !path.exists() && move_file(tmp, path).is_ok() {
                 return Ok(());
             }
-            let recovery = tmp.exists().then(|| tmp.clone());
+            let recovery = tmp.exists().then(|| tmp.to_owned());
             Err(AtomicWriteError::Ambiguous { source, recovery })
         }
     }

@@ -5,6 +5,7 @@
 
 pub mod fonts;
 pub mod fs;
+pub mod inference;
 pub mod memory;
 pub mod shortcuts;
 

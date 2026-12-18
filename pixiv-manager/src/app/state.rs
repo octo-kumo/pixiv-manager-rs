@@ -466,6 +466,8 @@ pub enum SettingsKey {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default)]
+    pub local_ai: crate::intelligence::Options,
     pub refresh_token: Option<String>,
     pub gallery_path: Option<PathBuf>,
     pub grid_size: u32,
@@ -637,6 +639,7 @@ impl Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            local_ai: Default::default(),
             refresh_token: None,
             gallery_path: None,
             grid_size: 200,
@@ -1002,6 +1005,7 @@ pub struct AppState {
     pub images: ImageState,
     /// Downloads, library and job state.
     pub jobs: JobsState,
+    pub local: crate::app::local::State,
 
     /// The window id captured from the runtime, used to close the window.
     pub window_id: Option<iced::window::Id>,

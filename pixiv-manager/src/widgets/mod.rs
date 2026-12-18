@@ -11,6 +11,7 @@ pub mod gallery_item;
 pub mod help;
 pub mod illust_detail;
 pub mod illust_info;
+pub mod local;
 pub mod onboarding;
 pub mod parallax_image;
 /// INTENTIONALLY UNUSED: the Feed tab's horizontal daily-ranking strip was

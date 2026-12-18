@@ -57,7 +57,14 @@ pub fn subscription(state: &AppState) -> iced::Subscription<Message> {
     // or shortcuts screen).
     // The closure must not capture anything (Subscription::map), so it emits
     // a generic EscapePressed and update() decides what to close.
-    if state.viewer.open
+    if state.local.busy() {
+        subs.push(
+            iced::time::every(std::time::Duration::from_millis(200))
+                .map(|_| Message::Local(crate::app::local::Action::Tick)),
+        );
+    }
+    if state.local.open
+        || state.viewer.open
         || state.artist.open
         || state.settings_open
         || state.show_help
@@ -197,6 +204,7 @@ pub fn subscription(state: &AppState) -> iced::Subscription<Message> {
         && !state.viewer.open
         && !state.artist.open
         && !state.settings_open
+        && !state.local.open
         && state.active_tab == crate::app::state::Tab::Search
         && !state.autocomplete_tags.is_empty()
     {

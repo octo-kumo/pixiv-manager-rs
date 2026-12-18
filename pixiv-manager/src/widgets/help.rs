@@ -31,6 +31,7 @@ const USAGE: &[(&str, &str)] = &[
     ("Tabs", "Recommend, Feed and Leaderboard are the Pixiv feeds. Twitter and Bilibili need their cookies set in Settings. Bookmarks mixes the bookmark library of every connected source."),
     ("Search", "Type in the search bar and press Enter on the Search tab. The ⚙ Filters toggle reveals tag / tool / option filters and sorting."),
     ("Tiles", "Click a tile to open the viewer. Shift-click toggles its bookmark. Click the author name to open their page."),
+    ("Local", "Open Local → Models & indexing to install optional offline search. Describe a scene, require or exclude suggested tags, or right-click a downloaded tile to correct its tags and find similar works. No account is needed."),
     ("Viewer", "Scroll or press ← → to flip pages; the page box jumps directly. Zoom with the mouse wheel."),
     ("Downloads", "The Bookmarks tab has sync + download-all jobs; the ⬇ button in the viewer downloads one work."),
     ("Settings", "The gear button opens every option; each one has its own Reset button."),

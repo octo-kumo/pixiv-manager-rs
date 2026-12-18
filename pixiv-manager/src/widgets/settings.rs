@@ -27,6 +27,15 @@ pub fn settings_screen(state: &AppState) -> iced::Element<'_, Message> {
         state,
     ));
 
+    rows.push(setting_row(
+        "Local AI",
+        crate::ui::button(iced::widget::text("Models, indexing and local search").size(13))
+            .on_press(Message::Local(crate::app::local::Action::Manage))
+            .into(),
+        None,
+        state,
+    ));
+
     // ── Grid size ──────────────────────────────────────────────────
     rows.push(setting_row(
         "Grid size (px)",

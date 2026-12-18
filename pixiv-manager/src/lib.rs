@@ -8,6 +8,7 @@ pub mod cli;
 pub mod core;
 pub mod frame;
 pub mod image;
+pub mod intelligence;
 pub mod io;
 pub mod media;
 pub mod onboarding_server;

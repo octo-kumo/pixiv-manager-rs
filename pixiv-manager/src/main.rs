@@ -58,6 +58,14 @@ fn main() -> iced::Result {
 
 /// The window title doubles as a taskbar busy indicator while jobs run.
 fn window_title(state: &AppState) -> String {
+    if state.local.open {
+        return if state.local.manage {
+            "Pixiv Manager — Local AI"
+        } else {
+            "Pixiv Manager — Local Search"
+        }
+        .into();
+    }
     if state.phase != pixiv_manager::app::state::AppPhase::Main {
         return "Pixiv Manager — Setup".to_string();
     }

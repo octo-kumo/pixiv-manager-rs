@@ -53,6 +53,24 @@ fn test_help() {
 }
 
 #[test]
+fn local_search_runs_offline_without_a_token_or_runtime() {
+    let world = Isolated::new();
+    let gallery = world.dir.path().join("empty-gallery");
+    std::fs::create_dir(&gallery).unwrap();
+    let output = world
+        .cli()
+        .args(["local", "--gallery"])
+        .arg(&gallery)
+        .args(["search", "auto:glasses", "--json"])
+        .assert()
+        .success();
+    let results: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert_eq!(results["hits"], serde_json::json!([]));
+    assert!(!world.config_file().exists());
+    assert!(!world.dir.path().join("models").exists());
+}
+
+#[test]
 fn test_version() {
     let cli = Isolated::new();
     cli.cli()

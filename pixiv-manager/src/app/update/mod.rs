@@ -917,6 +917,7 @@ pub(super) fn merge_page_by_date(
 /// land in the logs even at debug level.
 fn redact_message(message: &Message) -> String {
     match message {
+        Message::Local(_) => "Local".into(),
         Message::TokenSubmitted(_) => "TokenSubmitted(<redacted>)".into(),
         Message::TokenInputChanged(_) => "TokenInputChanged(<redacted>)".into(),
         Message::TokenValidated(Ok(_)) => "TokenValidated(Ok(<redacted>))".into(),
@@ -930,6 +931,7 @@ fn redact_message(message: &Message) -> String {
 pub(super) mod bilibili;
 pub(super) mod gallery;
 pub(super) mod jobs;
+pub(super) mod local;
 pub(super) mod onboarding;
 pub(super) mod settings;
 pub mod transform;
@@ -950,6 +952,13 @@ pub fn update(state: &mut AppState, message: Message) -> iced::Task<Message> {
 fn update_message(state: &mut AppState, message: Message) -> iced::Task<Message> {
     log::debug!("[update] Message: {}", redact_message(&message));
     match message {
+        Message::Local(action) => local::handle(state, action),
+        Message::EscapePressed | Message::WindowCloseRequested(_) if state.local.open => {
+            local::handle(state, crate::app::local::Action::Back)
+        }
+        Message::FocusSearch if state.local.open => {
+            iced::widget::operation::focus(crate::widgets::local::INPUT)
+        }
         // ── Onboarding: capture server, PKCE, token validation ──
         Message::StartOnboarding
         | Message::ClientBuilt(_)

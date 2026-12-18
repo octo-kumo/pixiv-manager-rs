@@ -5,6 +5,7 @@ pub mod config;
 pub mod download;
 pub mod follow;
 pub mod format;
+pub mod local;
 pub mod ranking;
 pub mod recommended;
 pub mod search;

@@ -11,6 +11,7 @@ use pixivj_rs::model::{
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum Message {
+    Local(crate::app::local::Action),
     // ── Onboarding ──────────────────────────────────────────────────
     /// Start the onboarding flow (server + instructions).
     StartOnboarding,

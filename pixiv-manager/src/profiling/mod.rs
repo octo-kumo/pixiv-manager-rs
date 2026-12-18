@@ -31,6 +31,7 @@ use std::time::Instant;
 pub fn message_name(message: &Message) -> &'static str {
     use Message::*;
     match message {
+        Local(_) => "Local",
         StartOnboarding => "StartOnboarding",
         OnboardingServerReady(_) => "OnboardingServerReady",
         TokenSubmitted(_) => "TokenSubmitted",

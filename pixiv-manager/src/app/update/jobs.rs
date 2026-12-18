@@ -1463,6 +1463,9 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> iced::Task<Messa
                     // The illust is now on disk — refresh the downloaded set
                     // so the Missing filter and tile checkmarks update.
                     tasks.push(iced::Task::done(Message::RefreshDownloaded));
+                    if state.settings.local_ai.automatic {
+                        tasks.push(super::local::downloaded(state));
+                    }
                 }
                 Err(e) => {
                     // A deleted illust (HTTP 404/410) will never download — mark

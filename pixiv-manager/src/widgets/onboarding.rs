@@ -41,9 +41,11 @@ pub fn onboarding_view(state: &AppState) -> iced::Element<'_, Message> {
                 });
 
             let mut instructions = iced::widget::column![
-                iced::widget::text("To use Pixiv Manager you need to authorize your Pixiv account.")
+                iced::widget::text("Sign in for online features, or search downloaded illustrations offline.")
                     .size(14),
                 login_button,
+                crate::ui::button(iced::widget::text("Search a local gallery without signing in").size(14))
+                    .on_press(Message::Local(crate::app::local::Action::Open)),
                 iced::widget::text("1. Click \"Log in with Pixiv\" above and sign in.").size(12),
                 iced::widget::text(
                     "2. The browser will try to open a pixiv://account/login?code=... link and show an error page — that's normal."
