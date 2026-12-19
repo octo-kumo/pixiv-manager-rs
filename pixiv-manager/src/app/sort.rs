@@ -46,7 +46,7 @@ impl SortKey {
     /// distance between the user-chosen `color` and the illust's palette
     /// (the first `level` entries); other keys are plain numeric extracts.
     /// When no color is chosen (or no palette exists) color sorts return 0.
-    fn extract_value(
+    pub(crate) fn extract_value(
         &self,
         illust: &Illustration,
         color: Option<[u8; 3]>,

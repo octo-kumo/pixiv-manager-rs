@@ -10,16 +10,16 @@ pub mod frame;
 pub mod image;
 pub mod intelligence;
 pub mod io;
+pub mod library;
 pub mod media;
 pub mod onboarding_server;
 pub mod platform;
+#[cfg(feature = "profiling")]
 pub mod profiling;
+pub mod search;
 pub mod source;
-pub mod theme;
 pub mod twitter;
-pub mod ui;
 pub mod viewer_tools;
-pub mod widgets;
 
 #[cfg(feature = "test-util")]
 pub mod test_util;

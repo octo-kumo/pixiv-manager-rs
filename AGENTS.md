@@ -36,18 +36,18 @@ platform-independent.
 
 ## Commands
 
-CI (`.github/workflows/ci.yml`) is the source of truth:
+See `.github/workflows/ci.yml` for checks and `.github/workflows/release.yml` for packaging.
 
 ```bash
 cargo fmt --check                                  # Linux
 cargo clippy --workspace --locked -- -D warnings   # Linux
-cargo test --workspace --locked                    # Linux, Windows, macOS
+cargo test --workspace --locked                    # Linux, plus Windows for platform and path changes
 cargo build --release --workspace --locked         # Linux, Windows, macOS
 ```
 
 - Focused test: `cargo test -p pixiv-manager <name>`; integration target:
   `cargo test -p pixiv-manager --test ui_tests`.
-- `rust-toolchain` pins **stable**; `--locked` everywhere.
+- `rust-toolchain` pins the Rust version; `--locked` everywhere.
 - `.cargo/config.toml` defines `cargo b` / `t` / `cl` aliases.
 - `./install.sh` is the Linux installer and stays Linux-specific.
 

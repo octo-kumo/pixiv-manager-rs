@@ -230,6 +230,16 @@ impl PixivApiClient {
         send_expect_json(resp).await
     }
 
+    pub async fn search_users(&self, word: &str) -> Result<SearchedUsers, PixivError> {
+        let params = [
+            param("word", word),
+            param("filter", "for_android"),
+            param("sort", "date_desc"),
+        ];
+        let resp = self.get("v1/search/user", &params).await?;
+        send_expect_json(resp).await
+    }
+
     pub async fn autocomplete(
         &self,
         filter: &SearchedIllustsFilter,
@@ -524,6 +534,15 @@ impl QueryParams for SearchedIllustsFilter {
         if let Some(v) = &self.filter {
             out.push(param("filter", serde_str(v)));
         }
+        if let Some(date) = self.start_date {
+            out.push(param("start_date", date.to_string()));
+        }
+        if let Some(date) = self.end_date {
+            out.push(param("end_date", date.to_string()));
+        }
+        if let Some(kind) = self.search_ai_type {
+            out.push(param("search_ai_type", kind.to_string()));
+        }
         if let Some(v) = self.include_translated_tag_results {
             out.push(param("include_translated_tag_results", v.to_string()));
         }
@@ -617,6 +636,42 @@ mod tests {
                 ("offset".to_string(), "30".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn advanced_search_wire_format_and_provider_suggestions() {
+        let filter = SearchedIllustsFilter {
+            word: "(猫 OR 犬) -鳥".into(),
+            search_target: Some(SearchTarget::TitleAndCaption),
+            sort: Some(SortOption::PopularDesc),
+            start_date: Some("2024-02-29".parse().unwrap()),
+            end_date: Some("2024-04-01".parse().unwrap()),
+            search_ai_type: Some(0),
+            merge_plain_keyword_results: Some(false),
+            include_translated_tag_results: Some(true),
+            ..Default::default()
+        };
+        let params: std::collections::HashMap<_, _> =
+            filter.to_query_params().into_iter().collect();
+        assert_eq!(params["word"], "(猫 OR 犬) -鳥");
+        assert_eq!(params["search_target"], "title_and_caption");
+        assert_eq!(params["sort"], "popular_desc");
+        assert_eq!(params["start_date"], "2024-02-29");
+        assert_eq!(params["end_date"], "2024-04-01");
+        assert_eq!(params["search_ai_type"], "0");
+        assert_eq!(params["merge_plain_keyword_results"], "false");
+        assert_eq!(params["include_translated_tag_results"], "true");
+        let tags: Autocomplete = serde_json::from_str(
+            r#"{"tags":[{"name":"猫","translated_name":"cat"},{"name":"犬"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(tags.tags[0].translated_name.as_deref(), Some("cat"));
+        let users: SearchedUsers = serde_json::from_str(
+            r#"{"user_previews":[{"user":{"id":"32","name":"Emma"}}],"next_url":"next"}"#,
+        )
+        .unwrap();
+        assert_eq!(users.user_previews[0].user.id, 32);
+        assert_eq!(users.next_url.as_deref(), Some("next"));
     }
 
     #[test]

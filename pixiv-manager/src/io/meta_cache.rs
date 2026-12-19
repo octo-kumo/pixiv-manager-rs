@@ -1,48 +1,58 @@
-//! On-disk cache for illust metadata and comments (`meta/{id}.json`).
-//!
-//! A corrupt or missing entry is treated as a miss, so the cache can never
-//! break the app.
-
+//! Bounded, independent detail and comment buckets. Import legacy entries on demand.
+use super::blocks;
 use pixivj_rs::model::{Comment, Illustration};
-use std::path::PathBuf;
+use serde::{de::DeserializeOwned, Serialize};
+use std::{collections::BTreeMap, path::PathBuf};
 
-/// Where per-illust metadata lives (alongside the library).
 fn meta_dir() -> PathBuf {
-    crate::io::paths::AppPaths::discover().meta_dir()
+    super::paths::AppPaths::discover().meta_dir()
 }
-
-/// Write `value` as compact JSON to `path` atomically. Returns false on
-/// failure (the caller treats a miss as "not cached").
-fn write_json_atomic<T: serde::Serialize>(path: &std::path::Path, value: &T) -> bool {
-    crate::io::save_json_compact_atomic(value, path).is_ok()
+fn shard(id: u64, suffix: &str) -> PathBuf {
+    let bucket = id.wrapping_mul(0x9e3779b97f4a7c15) >> 54;
+    meta_dir().join(format!("{bucket:03x}{suffix}.zst"))
 }
-
-fn read_json_atomic<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Option<T> {
-    let content = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&content).ok()
+fn records(id: u64, suffix: &str) -> Result<BTreeMap<u64, Vec<u8>>, String> {
+    match std::fs::read(shard(id, suffix)) {
+        Ok(bytes) => blocks::unpack(&blocks::decode(&bytes)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(e) => Err(e.to_string()),
+    }
 }
-
-/// The cached detail illustration for `id`.
+fn store(id: u64, suffix: &str, value: &impl Serialize) -> Result<(), String> {
+    let _guard = blocks::lock(&meta_dir())?;
+    let mut entries = records(id, suffix)?;
+    let bytes = postcard::to_stdvec(value).map_err(|e| e.to_string())?;
+    if entries.get(&id) == Some(&bytes) {
+        return Ok(());
+    }
+    entries.insert(id, bytes);
+    let raw = postcard::to_stdvec(&entries).map_err(|e| e.to_string())?;
+    super::write_atomic(&shard(id, suffix), &blocks::encode(&raw)?).map_err(|e| e.to_string())
+}
+fn load<T: DeserializeOwned + Serialize>(id: u64, suffix: &str) -> Option<T> {
+    if let Some(bytes) = records(id, suffix).unwrap_or_default().get(&id) {
+        return blocks::unpack(bytes).ok();
+    }
+    let path = meta_dir().join(format!("{id}{suffix}.json"));
+    let value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let _ = store(id, suffix, &value);
+    Some(value)
+}
 pub fn load_detail(id: u64) -> Option<Illustration> {
-    read_json_atomic(&meta_dir().join(format!("{id}.json")))
+    load::<Illustration>(id, "").filter(|i| i.id == id)
 }
-
-/// Persist a detail illustration for `id`.
 pub fn save_detail(id: u64, illust: &Illustration) {
-    write_json_atomic(&meta_dir().join(format!("{id}.json")), illust);
+    if let Err(e) = store(id, "", illust) {
+        log::warn!("Cannot cache detail: {e}")
+    }
 }
-
-/// The cached comments for `id`.
 pub fn load_comments(id: u64) -> Option<Vec<Comment>> {
-    read_json_atomic(&meta_dir().join(format!("{id}_comments.json")))
+    load(id, "_comments")
 }
-
-/// Persist comments for `id`.
 pub fn save_comments(id: u64, comments: &[Comment]) {
-    write_json_atomic(
-        &meta_dir().join(format!("{id}_comments.json")),
-        &comments.to_vec(),
-    );
+    if let Err(e) = store(id, "_comments", &comments) {
+        log::warn!("Cannot cache comments: {e}")
+    }
 }
 
 #[cfg(test)]
@@ -80,9 +90,11 @@ mod tests {
         assert_eq!(load_detail(7).unwrap().page_count, Some(2));
 
         // Corrupt the file → treated as a miss (never a panic).
-        let path = meta_dir().join("7.json");
+        let path = shard(7, "");
         std::fs::write(&path, b"not json").unwrap();
         assert!(load_detail(7).is_none());
+        assert!(store(7, "", &illust(7)).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"not json");
     }
 
     #[test]

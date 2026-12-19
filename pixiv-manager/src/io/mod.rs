@@ -4,6 +4,7 @@
 //! temp-file-plus-rename routine.
 
 pub mod atomic;
+pub(crate) mod blocks;
 pub mod colors;
 pub mod config;
 pub mod download;
@@ -11,6 +12,8 @@ pub mod library;
 pub mod meta_cache;
 pub mod migrate;
 pub mod paths;
+pub mod report;
+pub mod searches;
 
 pub use atomic::{
     cleanup_stale_atomic_temps, is_atomic_temp_file, save_json_atomic, save_json_compact_atomic,

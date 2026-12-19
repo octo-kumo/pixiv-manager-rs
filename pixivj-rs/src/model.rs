@@ -63,6 +63,8 @@ pub enum SearchTarget {
     ExactMatchForTags,
     #[serde(rename = "text")]
     Text,
+    #[serde(rename = "title_and_caption")]
+    TitleAndCaption,
     #[serde(rename = "keyword_and_tags")]
     KeywordAndTags,
 }
@@ -73,6 +75,8 @@ pub enum SortOption {
     DateAsc,
     #[serde(rename = "date_desc")]
     DateDesc,
+    #[serde(rename = "popular_desc")]
+    PopularDesc,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -204,11 +208,7 @@ pub struct Illustration {
     pub illust_ai_type: Option<i32>,
     /// Provider-specific extras that the shared (Pixiv-shaped) schema has no
     /// home for. Persisted with the item so library entries keep working.
-    #[serde(
-        rename = "provider_data",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "provider_data", default)]
     pub provider_data: Option<ProviderData>,
 }
 
@@ -217,7 +217,7 @@ pub struct Illustration {
 pub struct ProviderData {
     /// Bilibili: the comment-thread id (`basic.comment_id_str`), which is not
     /// the dynamic id and is required by the reply API.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub comment_oid: Option<String>,
 }
 
@@ -354,6 +354,9 @@ where
 {
     use serde::de::Error;
     use serde::Deserialize;
+    if !deserializer.is_human_readable() {
+        return u64::deserialize(deserializer);
+    }
     let v = serde_json::Value::deserialize(deserializer)?;
     match v {
         serde_json::Value::Number(n) => n
@@ -398,6 +401,17 @@ pub struct SearchedIllusts {
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 pub struct Autocomplete {
     pub tags: Vec<Tag>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct UserPreview {
+    pub user: Author,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct SearchedUsers {
+    pub user_previews: Vec<UserPreview>,
+    pub next_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
@@ -502,8 +516,11 @@ pub struct RecommendedIllustsFilter {
     pub include_privacy_policy: Option<bool>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct SearchedIllustsFilter {
+    pub start_date: Option<chrono::NaiveDate>,
+    pub end_date: Option<chrono::NaiveDate>,
+    pub search_ai_type: Option<u8>,
     pub filter: Option<FilterType>,
     #[serde(rename = "include_translated_tag_results")]
     pub include_translated_tag_results: Option<bool>,

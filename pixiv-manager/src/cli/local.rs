@@ -3,7 +3,7 @@ use crate::intelligence::{
     library::{download_client, Correction, QuerySession},
     models, search, Backend, Pack, PageKey, Progress,
 };
-use crate::io::{config::load_config, paths::AppPaths};
+use crate::io::{config::try_load_config, paths::AppPaths};
 use clap::{Args, Subcommand, ValueEnum};
 use std::{
     path::PathBuf,
@@ -20,6 +20,9 @@ pub struct Local {
     gallery: Option<PathBuf>,
     #[arg(long, global = true)]
     backend: Option<Backend>,
+    /// Input quality for new predictions. Higher settings upgrade existing previews.
+    #[arg(long, global = true)]
+    quality: Option<crate::intelligence::Quality>,
     /// Run query encoding and reference matching on the CPU even when indexing on a GPU
     #[arg(long, global = true)]
     cpu_queries: bool,
@@ -45,6 +48,7 @@ pub struct Local {
 #[derive(Clone, ValueEnum)]
 enum Vision {
     Off,
+    Compact,
     Base,
     Large,
 }
@@ -58,7 +62,7 @@ enum Command {
     },
     /// List optional packs and their installation status
     Models,
-    /// Install, update, or verify and repair packs (e.g. cpu haruka base)
+    /// Install, update, or verify and repair packs (e.g. cpu compact)
     Install {
         #[arg(required = true)]
         packs: Vec<Pack>,
@@ -115,12 +119,15 @@ fn progress(p: Progress) {
 
 pub async fn run(args: Local) -> Result<(), String> {
     let paths = AppPaths::discover();
-    let config = load_config().unwrap_or_default();
+    let config = try_load_config()?.unwrap_or_default();
     let gallery = args
         .gallery
         .or(config.gallery_path)
         .unwrap_or_else(crate::core::default_gallery_dir);
     let mut options = config.local_ai;
+    if let Some(quality) = args.quality {
+        options.quality = quality
+    }
     if let Some(backend) = args.backend {
         options.backend = backend;
     }
@@ -128,6 +135,7 @@ pub async fn run(args: Local) -> Result<(), String> {
     if let Some(vision) = args.vision {
         options.vision = match vision {
             Vision::Off => None,
+            Vision::Compact => Some(Pack::Compact),
             Vision::Base => Some(Pack::Base),
             Vision::Large => Some(Pack::Large),
         };
@@ -136,6 +144,9 @@ pub async fn run(args: Local) -> Result<(), String> {
         options.tagging = on;
     }
     options.ensemble |= args.ensemble;
+    if args.ensemble && args.tagging.is_none() {
+        options.tagging = true;
+    }
     options.characters |= args.characters;
     options.keywords |= args.keywords;
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -266,7 +277,13 @@ pub async fn run(args: Local) -> Result<(), String> {
             let index = indexer::load(&paths, &gallery, &options)?;
             let key = PageKey { id, page };
             let edits = index.correction(key, operation, &tag)?;
-            indexer::edit(&paths, &gallery, key, &edits)?;
+            indexer::edit_checked(
+                &paths,
+                &gallery,
+                key,
+                index.edits.get(&key).unwrap_or(&Default::default()),
+                &edits,
+            )?;
         }
     }
     Ok(())

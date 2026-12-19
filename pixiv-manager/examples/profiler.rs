@@ -1,8 +1,7 @@
 //! Headless AI-agent profiler harness (feature = `profiling`).
 //!
-//! Drives the real app (`update`/`view`/async tasks) against a local mock
-//! Pixiv API + image CDN, simulates a scripted user session (tab switches,
-//! scrolling, viewer, artist, filters, search, downloads), and writes a
+//! Exercises catalog search and filtering against a local mock
+//! Pixiv API + image CDN, uses deterministic gallery fixtures, and writes a
 //! profiling report.
 //!
 //! Usage:
@@ -18,10 +17,7 @@
 //!
 //! Outputs: `report.md`, `report.json`, `flamegraph.svg`, `hotspots.md`.
 
-use pixiv_manager::app::message::Message;
-use pixiv_manager::app::state::{AppPhase, AppState, ImageState, JobsState, Tab};
-use pixiv_manager::image::cache::{ImageCache, DEFAULT_MEMORY_BUDGET};
-use pixiv_manager::profiling::{begin_session, timed_update, timed_view};
+use pixiv_manager::profiling::begin_session;
 use pixivj_rs::api::PixivApiClient;
 use pixivj_rs::auth::{LazyTokenRefresher, PixivOAuthClient};
 use std::path::PathBuf;
@@ -177,298 +173,45 @@ async fn run_mock(listener: tokio::net::TcpListener, data: Arc<MockData>) {
     }
 }
 
-// ── Task executor (mini iced runtime) ───────────────────────────────────
-
-/// Execute an `iced::Task`, replying to any side-effect actions with sane
-/// defaults, and return every `Output` message it produced.
-fn execute_task(task: iced::Task<Message>, rt: &tokio::runtime::Runtime) -> Vec<Message> {
-    use iced::futures::StreamExt;
-    use iced_test::runtime;
-
-    let Some(stream) = runtime::task::into_stream(task) else {
-        return Vec::new();
+async fn run_scenario(api: &PixivApiClient) {
+    use pixiv_manager::{
+        profiling::Span,
+        search::{Catalog, SearchPlan},
     };
-    let mut outputs: Vec<Message> = Vec::new();
-    rt.block_on(async {
-        let mut stream = stream;
-        while let Some(action) = stream.next().await {
-            match action {
-                runtime::Action::Output(msg) => outputs.push(msg),
-                runtime::Action::LoadFont { channel, .. } => {
-                    let _ = channel.send(Ok(()));
-                }
-                runtime::Action::System(act) => match act {
-                    runtime::system::Action::GetInformation(tx) => {
-                        let _ = tx.send(runtime::system::Information {
-                            system_name: Some("Linux".into()),
-                            system_kernel: Some("mock".into()),
-                            system_version: None,
-                            system_short_version: None,
-                            cpu_brand: "MockCPU".into(),
-                            cpu_cores: Some(8),
-                            memory_total: 16 * 1024 * 1024 * 1024,
-                            memory_used: None,
-                            graphics_backend: "mock".into(),
-                            graphics_adapter: "mock".into(),
-                        });
-                    }
-                    runtime::system::Action::GetTheme(tx) => {
-                        let _ = tx.send(runtime::core::theme::Mode::Dark);
-                    }
-                    _ => {}
-                },
-                runtime::Action::Window(act) => match act {
-                    runtime::window::Action::Open(id, _settings, tx) => {
-                        let _ = tx.send(id);
-                    }
-                    runtime::window::Action::GetOldest(tx) => {
-                        let _ = tx.send(None);
-                    }
-                    runtime::window::Action::GetLatest(tx) => {
-                        let _ = tx.send(None);
-                    }
-                    runtime::window::Action::GetSize(_id, tx) => {
-                        let _ = tx.send(runtime::core::Size::new(1600.0, 900.0));
-                    }
-                    runtime::window::Action::GetMaximized(_id, tx) => {
-                        let _ = tx.send(false);
-                    }
-                    runtime::window::Action::GetMinimized(_id, tx) => {
-                        let _ = tx.send(None);
-                    }
-                    runtime::window::Action::GetPosition(_id, tx) => {
-                        let _ = tx.send(None);
-                    }
-                    runtime::window::Action::GetScaleFactor(_id, tx) => {
-                        let _ = tx.send(1.0);
-                    }
-                    runtime::window::Action::GetMode(_id, tx) => {
-                        let _ = tx.send(iced::window::Mode::Windowed);
-                    }
-                    runtime::window::Action::GetRawId(_id, tx) => {
-                        let _ = tx.send(0);
-                    }
-                    runtime::window::Action::GetMonitorSize(_id, tx) => {
-                        let _ = tx.send(None);
-                    }
-                    _ => {}
-                },
-                runtime::Action::Clipboard(act) => {
-                    if let runtime::clipboard::Action::Read { channel, .. } = act {
-                        let _ = channel.send(None);
-                    }
-                }
-                runtime::Action::Image(act) => match act {
-                    runtime::image::Action::Allocate(_handle, tx) => {
-                        let _ = tx.send(Err(runtime::image::Error::Unsupported));
-                    }
-                },
-                runtime::Action::Widget(_) | runtime::Action::Reload | runtime::Action::Exit => {}
+    let data = api
+        .get_recommended_illusts(&Default::default())
+        .await
+        .expect("mock response");
+    let index = Default::default();
+    let mut rows = vec![];
+    for n in 0..10000 {
+        let mut work = data.illusts[n % data.illusts.len()].clone();
+        work.id = n as u64 + 1;
+        rows.push(work);
+    }
+    let catalog = Catalog::new(rows, vec![], &index);
+    for _ in 0..10 {
+        for expr in [
+            "",
+            "views:>1000",
+            "order:views",
+            "is:r18",
+            "#cat",
+            "order:date",
+        ] {
+            let hits = {
+                let _span = Span::start("search");
+                SearchPlan::compile(expr, Default::default())
+                    .unwrap()
+                    .execute(&catalog, &index, &Default::default(), || false)
+            };
+            let _span = Span::start("gallery window");
+            for hit in hits.iter().take(120) {
+                std::hint::black_box(&catalog.documents[hit.row].work.title);
             }
         }
-    });
-    outputs
-}
-
-// ── Session driver ──────────────────────────────────────────────────────
-
-struct Driver {
-    state: AppState,
-    rt: tokio::runtime::Runtime,
-}
-
-impl Driver {
-    /// Dispatch a message and drain the resulting task cascade.
-    fn drive(&mut self, msg: Message) {
-        let task = timed_update(&mut self.state, msg);
-        self.drain(task);
-    }
-
-    fn drain(&mut self, task: iced::Task<Message>) {
-        let outputs = execute_task(task, &self.rt);
-        for msg in outputs {
-            self.drive(msg);
-        }
-    }
-
-    /// Measure one view pass at the current state.
-    fn view(&mut self) {
-        let _ = timed_view(&self.state);
     }
 }
-
-// ── Scenario ────────────────────────────────────────────────────────────
-
-/// A scripted "real user" session. Runs every update/view through the timed
-/// wrappers so frametime, memory and CPU attribution are recorded.
-fn run_scenario(d: &mut Driver) {
-    // 1. Load the Recommend tab from the mock API (network fetch).
-    d.drive(Message::TabSelected(Tab::Recommend));
-    d.view();
-    d.drive(Message::GalleryWindowChanged {
-        start: 0.0,
-        end: 900.0,
-    });
-    d.view();
-
-    // 2. Grow the tab into a 2000-item grid (like a big bookmark library) to
-    //    exercise lazy-thumbnail windowing + per-frame tree rebuild at scale.
-    let base = d
-        .state
-        .tabs
-        .recommend
-        .illustrations
-        .first()
-        .cloned()
-        .expect("recommended fixture must load");
-    let mut big: Vec<pixivj_rs::model::Illustration> = Vec::with_capacity(2000);
-    for i in 0..2000u64 {
-        let mut il = base.clone();
-        il.id = 9_000_000 + i;
-        big.push(il);
-    }
-    d.state.tabs.recommend.illustrations = big;
-    d.state.tabs.recommend.reapply(&d.state.images.palettes);
-
-    // 3. Simulate scrolling through the grid: each window triggers thumbnail
-    //    spawns (network+resize+disk) and a full view() rebuild.
-    for step in 0..8 {
-        let start = step as f32 * 800.0;
-        d.drive(Message::GalleryWindowChanged {
-            start,
-            end: start + 900.0,
-        });
-        d.view();
-    }
-    // Scroll into the bottom → rising edge LoadMore.
-    d.drive(Message::ScrollPositionChanged(false));
-    d.drive(Message::ScrollPositionChanged(true));
-    d.view();
-
-    // 4. Other tabs (network fetches).
-    d.drive(Message::TabSelected(Tab::Feed));
-    d.view();
-    d.drive(Message::TabSelected(Tab::Bookmarks));
-    d.view();
-    d.drive(Message::GalleryWindowChanged {
-        start: 0.0,
-        end: 900.0,
-    });
-    d.view();
-
-    // 5. Search: type, autocomplete, submit.
-    d.drive(Message::TabSelected(Tab::Search));
-    d.drive(Message::SearchTextChanged("frieren".into()));
-    d.drive(Message::SearchSubmitted);
-    d.view();
-    d.drive(Message::GalleryWindowChanged {
-        start: 0.0,
-        end: 900.0,
-    });
-    d.view();
-
-    // 6. Filter + sort on the big Recommend grid (reapply over 2000 items).
-    d.drive(Message::TabSelected(Tab::Recommend));
-    d.drive(Message::SortKeyClicked(
-        pixiv_manager::app::sort::SortKey::Views,
-    ));
-    d.drive(Message::SortKeyClicked(
-        pixiv_manager::app::sort::SortKey::Bookmarks,
-    ));
-    d.drive(Message::OptionFilterToggled(
-        pixiv_manager::app::filter::OptionFilterKey::R18,
-    ));
-    d.drive(Message::ToggleAdvancedFilters);
-    d.view();
-
-    // 7. Viewer: open the first (real, fetched) illust, page through, reopen
-    //    to expose duplicate detail requests.
-    let first = d
-        .state
-        .tabs
-        .recommend
-        .illustrations
-        .iter()
-        .find(|i| i.id < 9_000_000)
-        .map(|i| i.id)
-        .unwrap_or(0);
-    if first != 0 {
-        d.drive(Message::GalleryItemClicked(first));
-        d.view();
-        d.drive(Message::ViewerPageChanged(1));
-        d.drive(Message::ViewerPageSettled);
-        d.view();
-        // Re-open the same illust: the detail/comments/full-image URLs get
-        // requested again → duplicate-request detection.
-        d.drive(Message::ViewerClosed);
-        d.drive(Message::GalleryItemClicked(first));
-        d.view();
-        d.drive(Message::ViewerClosed);
-    }
-
-    // 8. Artist page.
-    if let Some(author) = d
-        .state
-        .tabs
-        .recommend
-        .illustrations
-        .iter()
-        .find(|i| i.id < 9_000_000)
-        .and_then(|i| i.user.as_ref())
-    {
-        d.drive(Message::ArtistOpened(author.id));
-        d.view();
-        d.drive(Message::ArtistClosed);
-    }
-
-    // 9. Debug overlay (per-frame /proc reads + canvas rasterization).
-    d.drive(Message::ToggleDebugOverlay);
-    d.view();
-    d.drive(Message::ToggleDebugOverlay);
-
-    // 10. Settings open/close + a debounced disk flush.
-    d.drive(Message::OpenSettings);
-    d.view();
-    d.drive(Message::CloseSettings);
-    d.drive(Message::FlushDisk);
-
-    // 11. Download job + bookmark toggle (write endpoints + disk persistence).
-    d.drive(Message::StartBookmarkSync);
-    d.drive(Message::FlushDisk);
-    if first != 0 {
-        d.drive(Message::BookmarkToggled(first));
-        d.drive(Message::FlushDisk);
-    }
-    d.drive(Message::StartDownloadAll);
-    d.drive(Message::FlushDisk);
-    d.view();
-
-    // 12. A few resize/re-render passes (window resize changes layout).
-    d.drive(Message::WindowResized {
-        width: 1280.0,
-        height: 800.0,
-    });
-    d.view();
-    d.drive(Message::WindowResized {
-        width: 1920.0,
-        height: 1080.0,
-    });
-    d.view();
-
-    // 13. CPU stress: concentrate work on the main thread so the sampling
-    //     profiler catches line-level culprits (view tree rebuild + the
-    //     filter/sort re-apply over the 2000-item grid).
-    for _ in 0..400 {
-        d.view();
-    }
-    for _ in 0..60 {
-        d.drive(Message::SortKeyClicked(
-            pixiv_manager::app::sort::SortKey::Id,
-        ));
-    }
-}
-
-// ── Entry point ─────────────────────────────────────────────────────────
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
@@ -538,12 +281,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("profiling control server on http://127.0.0.1:{bound}");
     }
 
-    // Build the app state pointed at the mock.
-    let mut driver = Driver {
-        state: build_state(mock_port, temp.path(), &rt),
-        rt,
-    };
+    let base = format!("http://127.0.0.1:{mock_port}");
+    // API client pointed at the mock; token provider pre-seeded so no real
+    // OAuth network call happens.
+    let refresher = Arc::new(LazyTokenRefresher::new(
+        PixivOAuthClient::new().expect("oauth client"),
+        "mock-refresh-token".into(),
+    ));
+    rt.block_on(refresher.update_tokens(
+        "mock-access-token".into(),
+        "mock-refresh-token".into(),
+        3600,
+    ));
+    refresher.set_user_id(123456789);
 
+    let client = PixivApiClient::new(refresher)?.with_base_url(base);
     // CPU sampling.
     if cpu_hz > 0 {
         pixiv_manager::profiling::cpu::set_frequency(cpu_hz);
@@ -552,19 +304,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let scenario_start = std::time::Instant::now();
-    run_scenario(&mut driver);
+    rt.block_on(run_scenario(&client));
     println!(
         "scenario ran in {:.2}s ({} update samples, {} view samples)",
         scenario_start.elapsed().as_secs_f64(),
         pixiv_manager::profiling::tracing::snapshot().update.len(),
         pixiv_manager::profiling::tracing::snapshot().view.len(),
     );
-    // Diagnostics: how many thumbnails actually reached the disk cache?
-    let cache_files = std::fs::read_dir(temp.path().join("cache"))
-        .map(|d| d.flatten().count())
-        .unwrap_or(0);
-    println!("disk cache files: {cache_files}");
-
     // Collect and write the report.
     let snapshot = pixiv_manager::profiling::tracing::snapshot();
     let mem = pixiv_manager::profiling::memory::snapshot();
@@ -592,43 +338,4 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
-}
-
-fn build_state(mock_port: u16, temp: &std::path::Path, rt: &tokio::runtime::Runtime) -> AppState {
-    let base = format!("http://127.0.0.1:{mock_port}");
-    let mut state = AppState {
-        phase: AppPhase::Main,
-        active_tab: Tab::Recommend,
-        window_size: (1600.0, 900.0),
-        images: ImageState {
-            image_cache: Arc::new(ImageCache::new(temp.join("cache"), DEFAULT_MEMORY_BUDGET)),
-            ..Default::default()
-        },
-        jobs: JobsState {
-            library_path: temp.join("library").join("bookmarks.json"),
-            download_queue_path: temp.join("library").join("download_queue.json"),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-
-    // API client pointed at the mock; token provider pre-seeded so no real
-    // OAuth network call happens.
-    let refresher = Arc::new(LazyTokenRefresher::new(
-        PixivOAuthClient::new().expect("oauth client"),
-        "mock-refresh-token".into(),
-    ));
-    rt.block_on(refresher.update_tokens(
-        "mock-access-token".into(),
-        "mock-refresh-token".into(),
-        3600,
-    ));
-    refresher.set_user_id(123456789);
-    state.client = Some(
-        PixivApiClient::new(refresher)
-            .expect("api client")
-            .with_base_url(base),
-    );
-
-    state
 }

@@ -28,7 +28,7 @@ impl Options {
 
     pub fn selected(&self, pack: Pack) -> bool {
         match pack {
-            Pack::Base | Pack::Large => self.vision == Some(pack),
+            Pack::Compact | Pack::Base | Pack::Large => self.vision == Some(pack),
             Pack::Haruka => self.tagging,
             Pack::Pixai => self.ensemble && self.tagging,
             Pack::Ccip => self.characters,

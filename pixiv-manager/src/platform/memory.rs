@@ -9,6 +9,7 @@ use std::sync::{Mutex, OnceLock};
 pub struct MemoryStats {
     pub process_used_mb: Option<f64>,
     pub system_total_mb: Option<f64>,
+    pub available_mb: Option<f64>,
 }
 
 const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
@@ -48,6 +49,7 @@ pub fn memory_stats() -> MemoryStats {
     let total = system.total_memory();
     MemoryStats {
         process_used_mb,
+        available_mb: (total > 0).then_some(system.available_memory() as f64 / BYTES_PER_MIB),
         system_total_mb: (total > 0).then_some(total as f64 / BYTES_PER_MIB),
     }
 }

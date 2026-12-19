@@ -24,6 +24,7 @@ pub enum Pack {
     MigraphX,
     CoreMl,
     CudaLibraries,
+    Compact,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -38,9 +39,30 @@ pub enum Backend {
     CoreMl,
 }
 
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialOrd,
+    Ord,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    clap::ValueEnum,
+)]
+pub enum Quality {
+    Fast,
+    #[default]
+    Balanced,
+    Original,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Options {
+    pub quality: Quality,
     pub backend: Backend,
     pub cpu_queries: bool,
     // TOML omits None; disabling semantic search must survive a restart.
@@ -56,10 +78,11 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            quality: Quality::Balanced,
             backend: Backend::Auto,
             cpu_queries: false,
-            vision: Some(Pack::Base),
-            tagging: true,
+            vision: Some(Pack::Compact),
+            tagging: false,
             ensemble: false,
             characters: false,
             keywords: false,
@@ -92,7 +115,7 @@ pub struct Page {
     pub identity: Vec<f32>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Edits {
     /// Manually added tags (true for character names).
     pub add: BTreeMap<String, bool>,

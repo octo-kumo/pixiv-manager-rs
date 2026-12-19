@@ -4,27 +4,31 @@
 > https://github.com/octo-kumo/pixiv-manager
 > this ver is on all measures, an improvement over the original
 
-![alt text](imgs/image.png)
+Pixiv Manager brings Pixiv artwork, Twitter/X photos and Bilibili dynamics
+into one desktop gallery. The Rust desktop uses GPUI Kit 1.0.0. The desktop
+and CLI share the catalog, local intelligence, search and storage services.
 
-![alt text](imgs/image2.png)
+The desktop opens Twitter’s For You timeline. Bookmarks combines all
+providers offline, showing recent artwork first and ranking searches by
+relevance. Use Pixiv search for online tags, authors and artwork IDs.
+Extra shows local artwork without a bookmark. Type a phrase such as
+`blue hair` to see tag suggestions, then press Tab to insert a tag. See the
+[desktop guide](docs/desktop.md) for search examples, migration, recovery,
+testing and performance measurements.
 
-![alt text](imgs/image3.png)
-
-A desktop client for browsing, filtering and downloading Pixiv artwork — and,
-since recently, your Twitter/X **photo feed and likes** and your Bilibili
-**dynamic feed** side by side with Pixiv bookmarks.
-
-Built in Rust with [iced](https://iced.rs): a Pixiv API library (`pixivj-rs`),
-the GUI/CLI app (`pixiv-manager`), and cookie-authenticated clients for
-Twitter (`pixiv-manager/src/twitter`) and Bilibili
-(`pixiv-manager/src/bilibili`) that fold their posts into the same unified
-media model.
+**Back up your application data before upgrading.** Both binaries import
+legacy collections at startup. Keep the backup and avoid using the earlier
+version to edit the same profile once imported.
 
 ## Supported platforms
 
-Linux x86-64 and Windows 10/11 x86-64 are supported and tested. macOS builds
-and passes the test suite in CI but has not had an interactive GUI test, so it
-is experimental.
+The target platforms are Linux and Windows x86-64. macOS on Apple Silicon
+is experimental. CI runs the full suite on Linux and adds Windows tests for
+changes to storage, platform code, shared paths or Windows build settings.
+After CI passes on `master`, the release workflow builds and checks the
+versioned binaries on all three platforms before publishing them.
+The [validation notes](docs/desktop.md#verification) describe what has been
+tested locally.
 
 Every GitHub release ships `pixiv-manager-VERSION-x86_64-linux.tar.gz`, a
 portable `pixiv-manager-VERSION-x86_64-windows.zip` and
@@ -35,8 +39,9 @@ so no Visual C++ Redistributable is needed: extract the zip and run.
 
 ## Build & run
 
-Requires stable Rust (pinned by `rust-toolchain`). On Windows the rustls crypto
-provider needs CMake and NASM on `PATH`.
+Use the Rust version pinned in `rust-toolchain`. Windows builds need the
+Windows SDK, CMake and NASM. For the Ubuntu development packages, see
+[the shared build setup](.github/actions/setup/action.yml).
 
 ```bash
 cargo build --release --locked
@@ -47,11 +52,11 @@ cargo build --release --locked
 `./install.sh` is the Linux installer (`~/.local/bin` plus a KDE desktop
 entry).
 
-Tests / lints (what CI runs, on Linux, Windows and macOS):
+Run the same checks as Linux CI with these commands.
 
 ```bash
 cargo fmt --check
-cargo clippy --workspace -- -D warnings
+cargo clippy --workspace --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
@@ -76,18 +81,14 @@ internal GraphQL endpoints as x.com, authenticated with your browser cookies.
 
 1. Export your x.com cookies in Netscape `cookies.txt` format (any "export
    cookies" browser extension works; keep `auth_token`, `ct0` and `twid`).
-2. Either drop the file at `./twitter_cookies.txt` or next to `config.toml`
-   (the app's config directory — the exact path is the hint in **Settings →
-   Twitter cookies file**), or point the app at the file there and press
-   **Reload**.
-3. The Twitter tab now shows your home timeline (For You / Following, photo
-   tweets only). The Bookmarks tab mixes Pixiv bookmarks with your liked
-   tweets; liking a tweet in the app auto-downloads its photos, and the
-   bookmark sync pulls likes into the local library.
+2. Select **Settings → Accounts → Twitter cookie file** or put
+   `twitter_cookies.txt` beside `config.toml`.
+3. Open Twitter or Twitter following to browse photos. Choose **Sync Twitter
+   likes** in Settings → Accounts to import them into Bookmarks.
 
-The cookies are only ever sent to `x.com` / `abs.twimg.com`; the file is
-gitignored and never read by tests. The app never reads browser cookie
-databases or OS credential stores — you export the file yourself.
+Treat cookie exports like passwords. Keep them private and out of version
+control. The application reads user exports and never opens the browser's
+credential database.
 
 ## Bilibili setup
 
@@ -95,14 +96,14 @@ Bilibili's web APIs are used directly with your browser cookies (`SESSDATA`,
 `bili_jct` and `DedeUserID`).
 
 1. Export your bilibili.com cookies in Netscape `cookies.txt` format.
-2. Either drop the file at `./bilibili_cookies.txt` or next to `config.toml`
-   (the exact path is the hint in **Settings → Bilibili cookies file**), or set
-   it there and press **Reload**.
+2. Choose **Settings → Accounts → Bilibili cookie file** or place
+   `bilibili_cookies.txt` beside `config.toml`. Select **Check Bilibili
+   session** to reload the export, confirm login and check renewal status.
 3. The Bilibili tab shows image dynamics (`DYNAMIC_TYPE_DRAW` / opus posts
    with pictures; videos and text-only posts are skipped) from either:
    - **Following** — everyone you follow (`t.bilibili.com`), or
    - **Users** — a fixed list of user ids you enter in
-     **Settings → Bilibili users** (e.g. `2105955, 12345678`).
+     **Settings → Accounts → Set users** (e.g. `2105955, 12345678`).
 
    Reposts resolve to the original post and are attributed to its author.
 4. Opening a dynamic shows its images (the original "大图" for the viewer and
@@ -115,15 +116,31 @@ the mixed Bookmarks tab and "Download all". Posts you already liked on
 Bilibili are imported into the local library the first time you see them in a
 feed.
 
+A cookie export is a snapshot. Bilibili's web client can renew a session
+using a separate token (`ac_time_value`) in browser local storage. A browser
+can therefore stay logged in while an older export stops working. The check
+in Settings only reads session status. It never renews credentials, changes
+the export or reads browser storage. If the session expires, export fresh
+cookies from the logged-in browser and check again. See the
+[community description of Bilibili renewal](https://github.com/pskdje/bilibili-API-collect/blob/main/docs/login/cookie_refresh.md).
+
 ## Usage notes
 
-- **Shift-click** any gallery tile to toggle its bookmark without opening the
-  viewer (bookmarking auto-downloads the images, Pixiv/Twitter/Bilibili
-  alike). A plain click opens the viewer.
-- Feeds paginate lazily and cache in memory: switching tabs or scrolling back
-  never refetches, and newly fetched Bilibili pages are merged into
-  newest-first order as they arrive instead of being re-sorted in bulk.
-- The dynamic "Created" timestamp, relative tile dates and date sorting all
+- Hover anywhere on a tile for details. Click to see the full image.
+  Use ← and → for pages, Ctrl+← and Ctrl+→ for adjacent works, and F1 for shortcuts.
+  Zoom with the wheel and drag the image or mini map to pan. Press `0` to fit
+  and `I` to hide or show details and comments.
+- Twitter posts have compact tools for combining split images, rotating
+  and resetting. Edits leave the original files intact.
+- Shift-click starts bookmarking and downloading missing artwork together.
+  A line across the top of each tile shows download progress. Set the
+  number of concurrent downloads in **Settings → Downloads**.
+- Ctrl-click toggles selection. Ctrl+Shift-click selects a range.
+  On macOS use ⌘ in place of Ctrl.
+- Online feeds load the next page as you reach the bottom. Open **Feed
+  loading** (double down arrow) to pause automatic loading, fetch one
+  page or load the remaining pages. Recent feeds remember your position.
+- The dynamic "Created" timestamp, tile dates and date sorting all
   come from Bilibili's `pub_ts` (string-encoded, as the API sends it).
 
 ## Refreshing the Twitter query ids
@@ -132,7 +149,7 @@ X rotates the opaque `queryId` values embedded in its web bundle every few
 months. When they go stale, Twitter fetches fail with an HTTP 404 and the app
 shows an error mentioning that the query id may have rotated.
 
-Open **Settings → Twitter → Update query ids**: the app fetches the current
+Choose **Settings → Accounts → Update query IDs**. The app fetches the current
 bundles from x.com itself (using your cookies), extracts the ids, writes them
 to `twitter_graphql.json`, and reloads the client — no rebuild, no shell
 script. The compiled-in defaults remain in
@@ -189,26 +206,15 @@ webpack maps embedded in `/tmp/x.html` (`<chunk id>:"<chunk name>"` and
 (e.g. `shared~bundle.Compose~bundle.HomeTimeline~bundle.LoggedInMain`) and
 download it as `https://abs.twimg.com/responsive-web/client-web/<name>.<hash>a.js`
 (note the trailing `a`), then grep it the same way. Copy the new values into
-`twitter_graphql.json` and reload Twitter in the app (the "Reload" button
-re-reads the file; a restart also picks it up).
+`twitter_graphql.json` and restart the app.
 
-### Verify the new ids
+### Read-only live checks
 
-The client's live smoke test reads `twitter_cookies.txt` from the repo root,
-hits the real endpoints and leaves your account state unchanged (the like
-round-trip unlikes and immediately re-likes the same tweet):
-
-```bash
-cargo test -p pixiv-manager --test twitter_tests -- --ignored live --nocapture
-```
-
-It prints the connected handle and page counts, and fails loudly if any
-endpoint still rejects the ids.
-
-The same kind of live smoke test exists for Bilibili (it needs
-`bilibili_cookies.txt` in the repo root and also leaves your account state
-unchanged):
+For a live test, use a private disposable profile containing only the two
+Netscape exports. Name them `twitter_cookies.txt` and `bilibili_cookies.txt`.
+Set `PIXIV_MANAGER_CONFIG_DIR` to that profile. The following ignored test
+reads account status, feeds, likes, pagination and comments.
 
 ```bash
-cargo test -p pixiv-manager --test bilibili_tests -- --ignored live --nocapture
+cargo test --locked -p pixiv-manager --test provider_reads -- --ignored --nocapture
 ```

@@ -11,7 +11,7 @@ pub mod shortcuts;
 
 pub use fs::replace_file;
 pub use memory::{memory_stats, MemoryStats};
-pub use shortcuts::{primary_label, primary_modifier, primary_shortcut};
+pub use shortcuts::{primary_key, primary_label, primary_shortcut};
 
 pub fn os_name() -> &'static str {
     std::env::consts::OS

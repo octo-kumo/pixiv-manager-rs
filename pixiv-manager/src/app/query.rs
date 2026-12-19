@@ -162,7 +162,7 @@ fn normalize(s: &str) -> String {
 }
 
 /// `*` wildcard match over normalized strings.
-fn glob_match(pattern: &str, text: &str) -> bool {
+pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
@@ -399,6 +399,8 @@ fn order(value: &str) -> Option<(SortKey, SortDirection)> {
         "sanity" => SortKey::Sanity,
         "pixels" | "size" => SortKey::Pixel,
         "pages" => SortKey::Pages,
+        "hue" => SortKey::Hue,
+        "color" | "colour" => SortKey::Srgb,
         _ => return None,
     };
     Some((key, dir))
@@ -449,6 +451,8 @@ const ORDER_VALUES: &[&str] = &[
     "pixels",
     "pages",
     "sanity",
+    "hue",
+    "color",
     "views_asc",
     "bookmarks_asc",
     "date_asc",
@@ -1061,45 +1065,26 @@ mod tests {
     }
 
     #[test]
-    fn query_mode_filters_and_sorts_through_the_reducer() {
-        use crate::app::filter::FilterMode;
-        use crate::app::message::Message;
-        use crate::app::state::{AppState, Tab};
-
+    fn query_mode_filters_and_sorts_in_the_catalog() {
+        use crate::search::{Catalog, SearchPlan};
         let mut a = tagged(1, &["cat"]);
         a.total_view = Some(10);
         let mut b = tagged(2, &["cat"]);
         b.total_view = Some(500);
         let c = tagged(3, &["dog"]);
-        let mut state = AppState::default();
-        state.active_tab = Tab::Recommend;
-        state.tabs.recommend.illustrations = vec![a, b, c];
-        let _ =
-            crate::app::update::update(&mut state, Message::FilterModeChanged(FilterMode::Query));
-        let _ = crate::app::update::update(
-            &mut state,
-            Message::SearchTextChanged("cat order:views".into()),
-        );
-        let ids: Vec<u64> = state.tabs.recommend.filtered.iter().map(|i| i.id).collect();
-        assert_eq!(ids, vec![2, 1]);
-
-        // The classic search text is untouched and ignored in Query mode.
-        assert!(state.tabs.recommend.filters.search_text.is_empty());
-
-        // Removing the `cat` chip leaves only the order token: everything shows.
-        let _ = crate::app::update::update(&mut state, Message::QueryTokenRemoved(0));
-        assert_eq!(state.tabs.recommend.filters.query_text, "order:views");
-        assert_eq!(state.tabs.recommend.filtered.len(), 3);
-
-        // Clearing keeps the mode.
-        let _ = crate::app::update::update(&mut state, Message::ResetFilters);
-        assert_eq!(state.tabs.recommend.filters.mode, FilterMode::Query);
-        assert!(state.tabs.recommend.filters.query_text.is_empty());
-
-        // Back to Classic: the classic search box works again.
-        let _ =
-            crate::app::update::update(&mut state, Message::FilterModeChanged(FilterMode::Classic));
-        let _ = crate::app::update::update(&mut state, Message::SearchTextChanged("dog".into()));
-        assert_eq!(state.tabs.recommend.filtered.len(), 1);
+        let index = Default::default();
+        let catalog = Catalog::new(vec![a, b, c], vec![], &index);
+        let ids = |text: &str| {
+            SearchPlan::compile(text, Default::default())
+                .unwrap()
+                .execute(&catalog, &index, &Default::default(), || false)
+                .into_iter()
+                .map(|h| h.key.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("#cat order:views"), vec![2, 1]);
+        assert_eq!(ids("order:views").len(), 3);
+        assert_eq!(ids("").len(), 3);
+        assert_eq!(ids("#dog"), vec![3]);
     }
 }

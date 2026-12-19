@@ -5,7 +5,7 @@ pub(super) type Weights<'a> = Vec<(&'a str, f32)>;
 
 // Both text and image vectors are L2-normalized by the corresponding encoder.
 // Independent accumulators let LLVM vectorize without fast-math reassociation.
-pub(super) fn cosine(a: &[f32], b: &[f32]) -> Result<f32, String> {
+pub(crate) fn cosine(a: &[f32], b: &[f32]) -> Result<f32, String> {
     if a.len() != b.len() {
         return Err("Embedding dimensions differ; rebuild the selected local index".into());
     }

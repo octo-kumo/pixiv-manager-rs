@@ -9,6 +9,7 @@ path = "src/lib.rs"
 
 [features]
 # Shared test fixtures for the bench and proptest suites.
+default = ["gpui-kit"]
 test-util = []
 # Profiling telemetry: global tracer, tagged allocator, pprof sampling and
 # the `profiler` example. Compiled out entirely when not enabled.
@@ -16,7 +17,8 @@ profiling = ["dep:pprof", "pixivj-rs/profiling"]
 
 [[bin]]
 name = "pixiv-manager"
-path = "src/main.rs"
+path = "src/desktop/main.rs"
+required-features = ["gpui-kit"]
 
 [[bin]]
 name = "pixiv-manager-cli"
@@ -29,7 +31,6 @@ required-features = ["profiling"]
 
 [dependencies]
 pixivj-rs = { path = "../pixivj-rs" }
-iced = { workspace = true }
 rfd = "0.17"
 fast_image_resize = "6"
 open = "5"
@@ -46,6 +47,9 @@ tokenizers = { version = "=0.22.2", default-features = false, features = ["fancy
 half = "2"
 zip = { version = "6", default-features = false, features = ["deflate"] }
 postcard = { version = "1", features = ["use-std"] }
+zstd = "0.12"
+rayon = "1"
+gpui-kit = { version = "=1.0.0", optional = true }
 fs2 = "0.4"
 csv = "1"
 libloading = "0.9"
@@ -83,12 +87,12 @@ windows-sys = { version = "0.61", features = [
 winresource = { version = "0.1", default-features = false }
 
 [dev-dependencies]
+gpui-kit = { version = "=1.0.0", features = ["test-support"] }
 proptest = { workspace = true }
 criterion = { workspace = true }
 tempfile = "3"
 assert_cmd = "2"
 predicates = "3"
-iced_test = "0.14"
 # Enable the shared test fixtures for the integration test suites.
 pixiv-manager = { path = ".", features = ["test-util"] }
 

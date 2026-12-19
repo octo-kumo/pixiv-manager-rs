@@ -1,7 +1,92 @@
 use lru::LruCache;
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+
+pub fn default_disk_mib() -> u64 {
+    8192
+}
+
+fn payload(name: &OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// Accesses update the in-process order only. File modification time seeds it
+/// once per launch. Prefer keeping bookmarked previews under disk pressure.
+struct Inventory {
+    sizes: LruCache<String, u64>,
+    bookmarks: HashSet<String>,
+    bytes: u64,
+    limit: u64,
+}
+impl Inventory {
+    fn scan(dir: &Path, limit: u64, bookmarks: HashSet<String>) -> Self {
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                if !payload(&name) {
+                    return None;
+                }
+                let metadata = entry.metadata().ok()?;
+                metadata.is_file().then(|| {
+                    (
+                        metadata.modified().ok(),
+                        name.to_string_lossy().into_owned(),
+                        metadata.len(),
+                    )
+                })
+            })
+            .collect();
+        files.sort_unstable();
+        let mut inventory = Self {
+            sizes: LruCache::unbounded(),
+            bytes: 0,
+            bookmarks,
+            limit,
+        };
+        for (_, name, bytes) in files {
+            inventory.bytes += bytes;
+            inventory.sizes.put(name, bytes);
+        }
+        inventory.trim(dir);
+        inventory
+    }
+    fn trim(&mut self, dir: &Path) {
+        if self.bytes <= self.limit {
+            return;
+        }
+        let mut skipped = Vec::new();
+        for bookmarked in [false, true] {
+            while self.bytes > self.limit {
+                let Some((key, len)) = self.sizes.pop_lru() else {
+                    break;
+                };
+                if !bookmarked && self.bookmarks.contains(&key) {
+                    skipped.push((key, len));
+                    continue;
+                }
+                match std::fs::remove_file(dir.join(&key)) {
+                    Ok(()) => self.bytes -= len,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.bytes -= len,
+                    Err(e) => {
+                        log::warn!("Cache eviction failed: {e}");
+                        skipped.push((key, len))
+                    }
+                }
+            }
+            for (key, len) in skipped.drain(..).rev() {
+                self.sizes.push(key, len);
+            }
+        }
+    }
+}
+
+use std::sync::{Arc, Mutex};
 
 /// Only temp files older than this are removed: a younger one may belong to a
 /// concurrent writer in another process.
@@ -15,7 +100,8 @@ pub const DEFAULT_MEMORY_BUDGET: usize = 96 * 1024 * 1024;
 /// miss. The app shares one instance behind an `Arc`.
 pub struct ImageCache {
     disk_dir: PathBuf,
-    memory: Mutex<LruCache<String, Vec<u8>>>,
+    inventory: Arc<Mutex<Option<Inventory>>>,
+    memory: Mutex<LruCache<String, Arc<[u8]>>>,
     memory_bytes: Mutex<usize>,
     max_memory_bytes: usize,
 }
@@ -25,6 +111,7 @@ impl Default for ImageCache {
     fn default() -> Self {
         Self {
             disk_dir: PathBuf::new(),
+            inventory: Default::default(),
             memory: Mutex::new(LruCache::unbounded()),
             memory_bytes: Mutex::new(0),
             max_memory_bytes: DEFAULT_MEMORY_BUDGET,
@@ -35,11 +122,33 @@ impl Default for ImageCache {
 impl ImageCache {
     /// Create a cache backed by `disk_dir` with the given RAM byte budget.
     pub fn new(disk_dir: PathBuf, max_memory_bytes: usize) -> Self {
+        Self::with_limit(
+            disk_dir,
+            max_memory_bytes,
+            default_disk_mib() << 20,
+            HashSet::new(),
+        )
+    }
+    pub fn with_limit(
+        disk_dir: PathBuf,
+        max_memory_bytes: usize,
+        disk_limit: u64,
+        bookmarks: HashSet<String>,
+    ) -> Self {
+        if disk_dir.as_os_str().is_empty() {
+            return Self {
+                max_memory_bytes,
+                ..Self::default()
+            };
+        }
         let _ = std::fs::create_dir_all(&disk_dir);
         // Only crash leftovers: an age guard keeps a live writer's temp file
         // safe when two processes share the cache.
         crate::io::cleanup_stale_atomic_temps(&disk_dir, STALE_TEMP_AGE);
         Self {
+            inventory: Arc::new(Mutex::new(Some(Inventory::scan(
+                &disk_dir, disk_limit, bookmarks,
+            )))),
             disk_dir,
             memory: Mutex::new(LruCache::unbounded()),
             memory_bytes: Mutex::new(0),
@@ -47,7 +156,7 @@ impl ImageCache {
         }
     }
 
-    fn cache_key(url: &str) -> String {
+    pub fn cache_key(url: &str) -> String {
         Sha256::digest(url.as_bytes())
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -62,16 +171,30 @@ impl ImageCache {
     /// is validated (image magic bytes) and promoted into the RAM layer.
     /// Corrupt disk entries are deleted and treated as a miss.
     pub fn get(&self, url: &str) -> Option<Vec<u8>> {
+        self.get_shared(url).map(|bytes| bytes.to_vec())
+    }
+
+    pub fn get_shared(&self, url: &str) -> Option<Arc<[u8]>> {
+        self.get_bounded(url, usize::MAX)
+    }
+
+    pub(crate) fn get_bounded(&self, url: &str, limit: usize) -> Option<Arc<[u8]>> {
         let key = Self::cache_key(url);
+        if let Some(inventory) = self.inventory.lock().unwrap().as_mut() {
+            inventory.sizes.get(&key);
+        }
         {
             let mut memory = self.memory.lock().unwrap();
             if let Some(data) = memory.get(&key) {
-                return Some(data.clone());
+                return (data.len() <= limit).then(|| data.clone());
             }
         }
 
+        if self.disk_dir.as_os_str().is_empty() {
+            return None;
+        }
         let path = self.disk_path(url);
-        if path.exists() {
+        if path.metadata().is_ok_and(|m| m.len() <= limit as u64) {
             #[cfg(feature = "profiling")]
             let start = std::time::Instant::now();
             if let Ok(data) = std::fs::read(&path) {
@@ -83,6 +206,7 @@ impl ImageCache {
                     start.elapsed(),
                 );
                 if looks_like_image(&data) {
+                    let data: Arc<[u8]> = data.into();
                     self.insert_memory(key, data.clone());
                     return Some(data);
                 }
@@ -97,29 +221,34 @@ impl ImageCache {
     /// them to disk atomically. No-op for the RAM-only default cache.
     pub fn insert(&self, url: &str, bytes: Vec<u8>) {
         let key = Self::cache_key(url);
+        let bytes: Arc<[u8]> = bytes.into();
         self.insert_memory(key.clone(), bytes.clone());
         if self.disk_dir.as_os_str().is_empty() {
             return;
         }
-        write_atomic(&self.disk_dir, &key, &bytes);
+        write_atomic(&self.disk_dir, &key, &bytes, &self.inventory);
     }
 
     /// Like [`ImageCache::insert`] but performs the disk write on a blocking
     /// thread so a large image doesn't stall the UI thread. The RAM layer is
     /// updated synchronously.
     pub async fn insert_async(&self, url: &str, bytes: Vec<u8>) {
+        self.insert_shared(url, bytes.into()).await
+    }
+    pub async fn insert_shared(&self, url: &str, bytes: Arc<[u8]>) {
         let key = Self::cache_key(url);
         self.insert_memory(key.clone(), bytes.clone());
         if self.disk_dir.as_os_str().is_empty() {
             return;
         }
         let dir = self.disk_dir.clone();
-        tokio::task::spawn_blocking(move || write_atomic(&dir, &key, &bytes))
+        let inventory = self.inventory.clone();
+        tokio::task::spawn_blocking(move || write_atomic(&dir, &key, &bytes, &inventory))
             .await
             .ok();
     }
 
-    fn insert_memory(&self, key: String, bytes: Vec<u8>) {
+    fn insert_memory(&self, key: String, bytes: Arc<[u8]>) {
         let mut memory = self.memory.lock().unwrap();
         let mut bytes_total = self.memory_bytes.lock().unwrap();
         if let Some(old) = memory.pop(&key) {
@@ -149,11 +278,16 @@ impl ImageCache {
         let mut memory = self.memory.lock().unwrap();
         memory.clear();
         *self.memory_bytes.lock().unwrap() = 0;
+        let mut inventory = self.inventory.lock().unwrap();
+        if let Some(disk) = inventory.as_mut() {
+            disk.sizes.clear();
+            disk.bytes = 0;
+        }
         if let Ok(entries) = std::fs::read_dir(&self.disk_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 let name = entry.file_name();
-                if !crate::io::is_atomic_temp_file(&name) {
+                if payload(&name) {
                     let _ = std::fs::remove_file(path);
                 }
             }
@@ -162,10 +296,23 @@ impl ImageCache {
 }
 
 /// Write `bytes` to `dir/key` through the shared atomic writer.
-fn write_atomic(dir: &std::path::Path, key: &str, bytes: &[u8]) {
+fn write_atomic(dir: &Path, key: &str, bytes: &[u8], inventory: &Mutex<Option<Inventory>>) {
+    if inventory
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|i| bytes.len() as u64 > i.limit)
+    {
+        return;
+    }
     let final_path = dir.join(key);
     if let Err(e) = crate::io::write_atomic(&final_path, bytes) {
         log::warn!("[image_cache] disk write failed: {e}");
+    } else if let Some(disk) = inventory.lock().unwrap().as_mut() {
+        let len = bytes.len() as u64;
+        let old = disk.sizes.put(key.to_string(), len).unwrap_or_default();
+        disk.bytes = disk.bytes.saturating_sub(old) + len;
+        disk.trim(dir);
     }
 }
 
@@ -175,7 +322,12 @@ fn write_atomic(dir: &std::path::Path, key: &str, bytes: &[u8]) {
 /// The cache is disposable: failures are logged and the legacy tree is left
 /// in place rather than risking partial deletion of anything else.
 pub fn migrate_legacy_cache(legacy: &std::path::Path, current: &std::path::Path) {
-    if !legacy.is_dir() || legacy == current {
+    if !legacy.is_dir()
+        || legacy == current
+        || legacy.is_symlink()
+        || current.is_symlink()
+        || current.starts_with(legacy)
+    {
         return;
     }
     let moved = migrate_tree(legacy, current);
@@ -198,6 +350,9 @@ fn migrate_tree(from_root: &std::path::Path, to_root: &std::path::Path) -> usize
             let rel_child = rel.join(entry.file_name());
             let from = from_root.join(&rel_child);
             let to = to_root.join(&rel_child);
+            if from.is_symlink() || to.is_symlink() {
+                continue;
+            }
             if from.is_dir() {
                 if std::fs::create_dir_all(&to).is_ok() {
                     dirs.push(rel_child);
@@ -211,7 +366,11 @@ fn migrate_tree(from_root: &std::path::Path, to_root: &std::path::Path) -> usize
                 let _ = std::fs::create_dir_all(parent);
             }
             let ok = std::fs::rename(&from, &to).is_ok()
-                || (std::fs::copy(&from, &to).is_ok() && std::fs::remove_file(&from).is_ok());
+                || std::fs::read(&from).is_ok_and(|bytes| {
+                    crate::io::write_atomic(&to, &bytes).is_ok()
+                        && std::fs::read(&to).is_ok_and(|actual| actual == bytes)
+                        && std::fs::remove_file(&from).is_ok()
+                });
             if ok {
                 moved += 1;
             }
@@ -230,7 +389,7 @@ fn looks_like_image(bytes: &[u8]) -> bool {
         [0xFF, 0xD8, 0xFF, ..]                       // JPEG
             | [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, ..] // PNG
             | [b'G', b'I', b'F', b'8', ..]           // GIF
-            | [b'R', b'I', b'F', b'F', .., b'W', b'E', b'B', b'P'] // WebP
+            | [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] // WebP
     )
 }
 
@@ -258,6 +417,31 @@ mod tests {
         assert!(cache.get("url1").is_none());
         cache.insert("url1", vec![1, 2, 3]);
         assert_eq!(cache.get("url1"), Some(vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn disk_budget_favors_bookmarks_and_clear_is_scoped() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let unrelated = dir.join("unrelated");
+        std::fs::write(&unrelated, b"keep").unwrap();
+        let cache = ImageCache::with_limit(
+            dir.to_owned(),
+            64,
+            32,
+            HashSet::from([ImageCache::cache_key("bookmark")]),
+        );
+        for url in ["bookmark", "old", "new"] {
+            cache.insert(url, vec![1; 16])
+        }
+        assert!(cache.disk_path("bookmark").exists());
+        assert!(cache.disk_path("new").exists());
+        assert!(!cache.disk_path("old").exists());
+        let bytes = cache.get_shared("bookmark").unwrap();
+        assert!(Arc::ptr_eq(&bytes, &cache.get_shared("bookmark").unwrap()));
+        cache.clear();
+        assert!(unrelated.exists());
+        assert_eq!(cache.memory_bytes(), 0);
     }
 
     #[test]

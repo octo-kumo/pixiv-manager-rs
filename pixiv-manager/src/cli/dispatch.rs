@@ -10,6 +10,8 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Search the offline bookmark and download catalog
+    Library(super::library::LibraryQuery),
     /// Offline gallery search, indexing, and optional model management
     Local(super::local::Local),
     /// Download bookmarked illusts (or a specific illust by id)
@@ -93,11 +95,8 @@ pub async fn build_client() -> Result<pixivj_rs::api::PixivApiClient, pixivj_rs:
         refresh_token,
         proxy,
         |new_token| {
-            if let Some(mut settings) = crate::io::config::load_config() {
-                if settings.refresh_token.as_deref() != Some(new_token.as_str()) {
-                    settings.refresh_token = Some(new_token);
-                    crate::io::config::save_config(&settings);
-                }
+            if let Err(e) = crate::io::config::rotate_token(new_token) {
+                eprintln!("Could not save refreshed credentials: {e}");
             }
         },
         true,
@@ -108,6 +107,7 @@ pub async fn build_client() -> Result<pixivj_rs::api::PixivApiClient, pixivj_rs:
 /// Run the CLI: parse args, build client, dispatch.
 pub async fn run() {
     let cli = Cli::parse();
+    crate::io::migrate::run_startup_migrations(&crate::io::paths::AppPaths::discover());
 
     let command = match cli.command {
         Some(cmd) => cmd,
@@ -118,6 +118,12 @@ pub async fn run() {
     };
 
     match command {
+        Command::Library(query) => {
+            if let Err(error) = query.run() {
+                eprintln!("Library: {error}");
+                std::process::exit(1);
+            }
+        }
         Command::Local(command) => {
             if let Err(error) = super::local::run(command).await {
                 eprintln!("Local search: {error}");

@@ -19,7 +19,9 @@ pub(super) struct Batch {
     pub pending: Vec<Pack>,
 }
 
+#[derive(Clone)]
 pub(super) struct Source {
+    pub preview: bool,
     pub path: PathBuf,
     pub stamp: Stamp,
 }
@@ -28,6 +30,15 @@ fn modified_ns(metadata: &fs::Metadata) -> std::io::Result<i128> {
     Ok(match metadata.modified()?.duration_since(UNIX_EPOCH) {
         Ok(d) => d.as_nanos() as i128,
         Err(e) => -(e.duration().as_nanos() as i128),
+    })
+}
+
+pub(super) fn stamp(path: &Path) -> std::io::Result<Stamp> {
+    let metadata = path.symlink_metadata()?;
+    Ok(Stamp {
+        path_digest: Sha256::digest(path.as_os_str().as_encoded_bytes()).into(),
+        bytes: metadata.len(),
+        modified_ns: modified_ns(&metadata)?,
     })
 }
 
@@ -60,7 +71,12 @@ pub(super) fn scan(gallery: &Path, job: Option<&Job<'_>>) -> Result<Vec<Batch>, 
         job.report("Scanning downloads", 0, 0)?;
     }
     let message = |e| format!("Cannot scan gallery: {e}");
-    for entry in fs::read_dir(gallery).map_err(message)? {
+    let entries = match fs::read_dir(gallery) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(batches),
+        Err(e) => return Err(message(e)),
+    };
+    for entry in entries {
         if let Some(job) = job {
             job.check()?;
         }
@@ -96,7 +112,17 @@ pub(super) fn scan(gallery: &Path, job: Option<&Job<'_>>) -> Result<Vec<Batch>, 
                 bytes: metadata.len(),
                 modified_ns,
             };
-            if sources.insert(key, Source { path, stamp }).is_none() {
+            if sources
+                .insert(
+                    key,
+                    Source {
+                        path,
+                        stamp,
+                        preview: false,
+                    },
+                )
+                .is_none()
+            {
                 count += 1;
                 if let Some(job) = job {
                     if count % 256 == 0 {
@@ -110,4 +136,58 @@ pub(super) fn scan(gallery: &Path, job: Option<&Job<'_>>) -> Result<Vec<Batch>, 
         job.report("Scanning downloads", count, count)?;
     }
     Ok(batches)
+}
+
+// Use only already cached, uncropped provider previews. An absent preview
+// never causes a network request or takes priority over an original.
+pub(super) fn include_previews(
+    paths: &crate::io::paths::AppPaths,
+    batches: &mut [Batch],
+) -> Result<(), String> {
+    use crate::{image::cache::ImageCache, io::library::BookmarkLibrary};
+    if !paths.image_cache_dir().is_dir() {
+        return Ok(());
+    }
+    let library = BookmarkLibrary::try_load(&paths.bookmarks_file())?;
+    for work in library.illusts {
+        let id = work.id;
+        let detail =
+            if work.image_urls.is_none() && *paths == crate::io::paths::AppPaths::discover() {
+                crate::io::meta_cache::load_detail(id)
+            } else {
+                None
+            };
+        let work = detail.as_ref().unwrap_or(&work);
+        for page in 0..work.meta_pages.len().max(1) {
+            let urls = work
+                .meta_pages
+                .get(page)
+                .map(|p| (&p.image_urls.large, &p.image_urls.medium))
+                .or_else(|| work.image_urls.as_ref().map(|u| (&u.large, &u.medium)));
+            let Some((large, medium)) = urls else {
+                continue;
+            };
+            let key = PageKey { id, page };
+            let hash = (id ^ (page as u64).rotate_left(32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let sources = &mut batches[(hash >> 56) as usize].sources;
+            if sources.contains_key(&key) {
+                continue;
+            }
+            for url in [large, medium].into_iter().flatten() {
+                let path = paths.image_cache_dir().join(ImageCache::cache_key(url));
+                if let Ok(stamp) = stamp(&path) {
+                    sources.insert(
+                        key,
+                        Source {
+                            path,
+                            stamp,
+                            preview: true,
+                        },
+                    );
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
 }

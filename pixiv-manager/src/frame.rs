@@ -1,26 +1,8 @@
-//! Frame pacing and frame-time telemetry.
-//!
-//! * **Frame times** — [`record_frame`] is called once per *rendered frame*
-//!   by the root [`FrameTick`] widget (a `RedrawRequested` listener that is
-//!   always part of the widget tree — iced only rebuilds `view()` when
-//!   messages arrive, so the update wrapper is NOT a frame hook). The debug
-//!   overlay (F3) turns this into the FPS readout, the median frame time and
-//!   a rolling time chart.
-//! * **FPS limit** — the app is event-driven: it redraws when the runtime
-//!   publishes messages, when widgets react to events, and when our
-//!   continuous *animations* (parallax springs, gallery glide, R-18 blur
-//!   transition) request frames. The animation requests go through
-//!   [`request_redraw_gated`]: with a limit set, the next animation frame is
-//!   scheduled one frame slot after the *actually rendered* last frame
-//!   (tracked by [`FrameTick`]) instead of "as soon as possible" — so every
-//!   loop the app itself animates is capped at the configured FPS while
-//!   event-driven redraws (input, thumbnails, loads) stay instant.
-
-use iced::advanced::Shell;
-use iced::time;
+//! Animation frame pacing and rolling telemetry.
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time;
 
 /// Process start (the frame-time clock's origin).
 static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -121,24 +103,16 @@ pub fn animation_gate() -> time::Duration {
     }
 }
 
-/// Request an *animation* redraw, scheduled through the configured fps
-/// limit ("as soon as possible" when uncapped).
-pub fn request_redraw_gated<Message>(shell: &mut Shell<'_, Message>) {
-    if limit_fps() == 0 {
-        shell.request_redraw();
-    } else {
-        shell.request_redraw_at(
-            time::Instant::now() + animation_gate().max(time::Duration::from_millis(1)),
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // The FPS limit is global. Concurrent setters invalidate each other's assertions.
+    static LIMIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn limit_roundtrip() {
+        let _guard = LIMIT_LOCK.lock().unwrap();
         set_limit(60);
         assert_eq!(limit_fps(), 60);
         set_limit(0);
@@ -147,6 +121,7 @@ mod tests {
 
     #[test]
     fn animation_gate_zero_when_uncapped() {
+        let _guard = LIMIT_LOCK.lock().unwrap();
         set_limit(0);
         assert_eq!(animation_gate(), time::Duration::ZERO);
         set_limit(60);
@@ -158,6 +133,7 @@ mod tests {
 
     #[test]
     fn median_of_recorded_frames() {
+        let _guard = LIMIT_LOCK.lock().unwrap();
         set_limit(0);
         // Fresh window (test order may have recorded elsewhere; only assert
         // monotonic behavior, not exact values).
@@ -168,82 +144,5 @@ mod tests {
         }
         let after = median_frame_ms();
         assert!(after >= before && after > 0.0, "{before} → {after}");
-    }
-}
-
-// ── The frame-tick widget ──────────────────────────────────────────────
-
-/// A zero-size widget that records every rendered frame. It must sit in the
-/// root widget tree at all times: iced only rebuilds `view()` when messages
-/// arrive, so `update()`/`view()` wrappers are not frame hooks — but every
-/// widget (including this one) receives an `Event::Window(RedrawRequested)`
-/// each rendered frame. `record_frame` feeds both the debug overlay's FPS /
-/// median / chart and the FPS limiter's pacing.
-pub struct FrameTick;
-
-impl<Message, Theme, Renderer> iced::advanced::Widget<Message, Theme, Renderer> for FrameTick
-where
-    Renderer: iced::advanced::Renderer,
-{
-    fn tag(&self) -> iced::advanced::widget::tree::Tag {
-        iced::advanced::widget::tree::Tag::stateless()
-    }
-
-    fn state(&self) -> iced::advanced::widget::tree::State {
-        iced::advanced::widget::tree::State::None
-    }
-
-    fn size(&self) -> iced::Size<iced::Length> {
-        iced::Size {
-            width: iced::Length::Fixed(0.0),
-            height: iced::Length::Fixed(0.0),
-        }
-    }
-
-    fn layout(
-        &mut self,
-        _tree: &mut iced::advanced::widget::Tree,
-        _renderer: &Renderer,
-        _limits: &iced::advanced::layout::Limits,
-    ) -> iced::advanced::layout::Node {
-        iced::advanced::layout::Node::new(iced::Size::ZERO)
-    }
-
-    fn update(
-        &mut self,
-        _tree: &mut iced::advanced::widget::Tree,
-        event: &iced::Event,
-        _layout: iced::advanced::Layout<'_>,
-        _cursor: iced::advanced::mouse::Cursor,
-        _renderer: &Renderer,
-        _clipboard: &mut dyn iced::advanced::Clipboard,
-        _shell: &mut Shell<'_, Message>,
-        _viewport: &iced::Rectangle,
-    ) {
-        if let iced::Event::Window(iced::window::Event::RedrawRequested(_)) = event {
-            record_frame();
-        }
-    }
-
-    fn draw(
-        &self,
-        _tree: &iced::advanced::widget::Tree,
-        _renderer: &mut Renderer,
-        _theme: &Theme,
-        _style: &iced::advanced::renderer::Style,
-        _layout: iced::advanced::Layout<'_>,
-        _cursor: iced::advanced::mouse::Cursor,
-        _viewport: &iced::Rectangle,
-    ) {
-    }
-}
-
-impl<Message, Theme, Renderer> From<FrameTick> for iced::Element<'static, Message, Theme, Renderer>
-where
-    Renderer: iced::advanced::Renderer + 'static,
-    Theme: 'static,
-{
-    fn from(widget: FrameTick) -> Self {
-        iced::Element::new(widget)
     }
 }

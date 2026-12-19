@@ -18,6 +18,13 @@ use crate::platform::fs::{move_file, replace_file, ReplaceOutcome};
 /// [`is_atomic_temp_file`] rather than re-deriving this pattern.
 pub const TEMP_MARKER: &str = ".pixiv-manager-tmp-";
 
+static WRITTEN: AtomicU64 = AtomicU64::new(0);
+/// Payload bytes staged during this process, including attempts where the
+/// final replacement later failed. Filesystem journal overhead is excluded.
+pub fn bytes_staged() -> u64 {
+    WRITTEN.load(Ordering::Relaxed)
+}
+
 const CREATE_ATTEMPTS: u32 = 32;
 
 static REPLACE_LOCK: Mutex<()> = Mutex::new(());
@@ -142,6 +149,7 @@ fn write_inner(path: &Path, bytes: &[u8], visibility: Visibility) -> Result<(), 
     let (mut file, tmp) = create_temp(path, dir, visibility).map_err(intact)?;
     let written = (|| -> io::Result<()> {
         file.write_all(bytes)?;
+        WRITTEN.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         file.sync_all()
     })();
     drop(file);
@@ -183,7 +191,7 @@ pub fn commit_staged(tmp: &Path, path: &Path) -> Result<(), AtomicWriteError> {
 fn create_temp(
     dest: &Path,
     dir: &Path,
-    visibility: Visibility,
+    #[cfg_attr(not(unix), allow(unused_variables))] visibility: Visibility,
 ) -> io::Result<(std::fs::File, PathBuf)> {
     let mut last = io::Error::new(io::ErrorKind::AlreadyExists, "no unique temp name");
     for _ in 0..CREATE_ATTEMPTS {

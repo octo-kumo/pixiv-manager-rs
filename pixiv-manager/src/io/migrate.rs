@@ -2,7 +2,7 @@
 //!
 //! Persistent state (library, queue, colours, metadata, viewer transforms) is
 //! moved with copy-verify-delete semantics: a file disappears from the old
-//! location only after its new copy has the same length. Anything that cannot
+//! location only after verifying the copy byte for byte. Anything that cannot
 //! be moved stays where it is and is logged, so a failed migration can never
 //! lose bookmarks. The image cache is disposable and migrated best effort.
 
@@ -13,13 +13,127 @@ use crate::io::paths::AppPaths;
 /// Age above which a temp file is treated as a crash leftover.
 const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
 
+#[derive(Default)]
+pub struct Migration {
+    pub records: usize,
+    pub original: u64,
+    pub stored: u64,
+    pub issues: Vec<String>,
+}
+impl Migration {
+    pub fn summary(&self) -> String {
+        let mut notes = self.issues.clone();
+        if self.original > 0 {
+            notes.push(format!(
+                "Migrated {} records · {} bytes of retained originals · {} bytes in new stores",
+                self.records, self.original, self.stored
+            ));
+        }
+        notes.join(" · ")
+    }
+}
+
 /// Run every startup migration and cleanup, in order.
 ///
 /// Must run before anything reads the library or the cache, and after the
 /// paths are known.
 pub fn run_startup_migrations(paths: &AppPaths) {
+    let report = migrate(paths, |_| {});
+    if report.original > 0 {
+        log::info!("{}", report.summary());
+    }
+}
+
+pub fn migrate(paths: &AppPaths, mut progress: impl FnMut(&'static str)) -> Migration {
+    let mut report = Migration::default();
+    let _guard = match super::blocks::lock(&paths.data_dir.join("migrations")) {
+        Ok(lock) => lock,
+        Err(e) => {
+            log::error!("[migrate] {e}");
+            report.issues.push(e);
+            return report;
+        }
+    };
     for legacy in paths.legacy_data_roots() {
         migrate_legacy_data(&legacy, &paths.data_dir);
+    }
+    fn import<T: super::blocks::Collection>(
+        name: &'static str,
+        file: std::path::PathBuf,
+        source: Option<std::path::PathBuf>,
+        report: &mut Migration,
+        progress: &mut impl FnMut(&'static str),
+    ) {
+        let legacy = source.as_ref().unwrap_or(&file);
+        let dir = file.with_extension("store");
+        if !legacy.is_file() || dir.join("current").exists() {
+            return;
+        }
+        progress(name);
+        match super::blocks::load_from::<T>(&file, legacy) {
+            Ok(Some(value)) if dir.join("current").is_file() => {
+                report.records += value.rows().count();
+                report.original += legacy.metadata().map_or(0, |m| m.len());
+                match super::report::usage(&dir) {
+                    Ok(bytes) => report.stored += bytes,
+                    Err(e) => report.issues.push(format!("{name} inventory failed · {e}")),
+                }
+            }
+            Ok(_) => report.issues.push(format!("Recover {name} before editing")),
+            Err(e) => {
+                log::error!("[migrate] {name}: {e}");
+                report.issues.push(format!("Cannot migrate {name} · {e}"));
+            }
+        }
+    }
+    let bookmarks = paths.bookmarks_file();
+    let source = (!bookmarks.exists()).then(|| paths.legacy_bookmarks_file());
+    import::<super::library::BookmarkLibrary>(
+        "bookmarks",
+        bookmarks,
+        source,
+        &mut report,
+        &mut progress,
+    );
+    import::<super::library::DownloadQueue>(
+        "download queue",
+        paths.download_queue_file(),
+        None,
+        &mut report,
+        &mut progress,
+    );
+    import::<std::collections::HashMap<u64, Vec<[u8; 3]>>>(
+        "palettes",
+        paths.colors_file(),
+        None,
+        &mut report,
+        &mut progress,
+    );
+    import::<std::collections::HashMap<u64, crate::viewer_tools::ViewTransform>>(
+        "viewer settings",
+        paths.viewer_transforms_file(),
+        None,
+        &mut report,
+        &mut progress,
+    );
+    if let Ok(entries) = std::fs::read_dir(paths.intelligence_dir().join("galleries")) {
+        for item in entries
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        {
+            import::<
+                std::collections::BTreeMap<
+                    crate::intelligence::PageKey,
+                    crate::intelligence::Edits,
+                >,
+            >(
+                "corrections",
+                item.path().join("edits.bin"),
+                None,
+                &mut report,
+                &mut progress,
+            );
+        }
     }
     if let Some(legacy_cache) = crate::io::paths::legacy_image_cache_dir() {
         if legacy_cache != paths.image_cache_dir() {
@@ -35,6 +149,7 @@ pub fn run_startup_migrations(paths: &AppPaths) {
     ] {
         crate::io::cleanup_stale_atomic_temps(&dir, STALE_TEMP_AGE);
     }
+    report
 }
 
 /// Move `legacy_root/library` into `data_dir/library` when the destination is
@@ -44,12 +159,15 @@ pub fn run_startup_migrations(paths: &AppPaths) {
 pub fn migrate_legacy_data(legacy_root: &Path, data_dir: &Path) -> usize {
     let from = legacy_root.join("library");
     let to = data_dir.join("library");
-    if !from.is_dir() || to.exists() {
+    if !from.is_dir() || from.is_symlink() || to.is_symlink() || from == to {
         return 0;
     }
     if std::fs::create_dir_all(data_dir).is_err() {
         log::warn!("[migrate] cannot create {}", data_dir.display());
         return 0;
+    }
+    if to.exists() {
+        return copy_tree(&from, &to);
     }
     match std::fs::rename(&from, &to) {
         Ok(()) => {
@@ -67,7 +185,7 @@ pub fn migrate_legacy_data(legacy_root: &Path, data_dir: &Path) -> usize {
     }
 }
 
-/// Copy every file, verifying its length, and only then remove the source.
+/// Copy every file, verifying its content, and only then remove the source.
 fn copy_tree(from: &Path, to: &Path) -> usize {
     let mut moved = 0;
     let mut stack = vec![from.to_path_buf()];
@@ -81,7 +199,13 @@ fn copy_tree(from: &Path, to: &Path) -> usize {
                 continue;
             };
             let dst = to.join(rel);
-            if src.is_dir() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() || dst.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
                 let _ = std::fs::create_dir_all(&dst);
                 stack.push(src);
                 continue;
@@ -92,10 +216,16 @@ fn copy_tree(from: &Path, to: &Path) -> usize {
             if let Some(parent) = dst.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            match std::fs::copy(&src, &dst) {
-                Ok(copied) => {
-                    let same_len = std::fs::metadata(&src)
-                        .map(|m| m.len() == copied)
+            if !kind.is_file() {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&src) else {
+                continue;
+            };
+            match super::write_atomic_private(&dst, &bytes) {
+                Ok(()) => {
+                    let same_len = std::fs::read(&dst)
+                        .map(|actual| actual == bytes)
                         .unwrap_or(false);
                     if same_len {
                         let _ = std::fs::remove_file(&src);
@@ -119,7 +249,7 @@ fn count_files(root: &Path) -> usize {
             continue;
         };
         for entry in entries.flatten() {
-            if entry.path().is_dir() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 stack.push(entry.path());
             } else {
                 count += 1;
@@ -132,6 +262,39 @@ fn count_files(root: &Path) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_bookmark_array_is_imported_once() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = super::AppPaths::rooted(root.path().to_owned());
+        let source = paths.legacy_bookmarks_file();
+        let works = [
+            crate::test_util::mock_illust(42),
+            crate::test_util::mock_illust(crate::media::twitter_key(42)),
+        ];
+        let original = serde_json::to_vec(&works).unwrap();
+        std::fs::write(&source, &original).unwrap();
+        let mut labels = Vec::new();
+        let report = super::migrate(&paths, |category| labels.push(category));
+        assert_eq!(labels, ["bookmarks"]);
+        assert_eq!(report.records, 2);
+        assert_eq!(report.original, original.len() as u64);
+        assert!(report.stored > 0 && report.issues.is_empty());
+        let target = paths.bookmarks_file();
+        let mut loaded = super::super::library::BookmarkLibrary::try_load(&target).unwrap();
+        assert_eq!(serde_json::to_vec(&loaded.illusts).unwrap(), original);
+        assert!(loaded.remove(42));
+        loaded.save_atomic(&target).unwrap();
+        super::run_startup_migrations(&paths);
+        assert_eq!(
+            super::super::library::BookmarkLibrary::try_load(&target)
+                .unwrap()
+                .illusts
+                .len(),
+            1
+        );
+        assert_eq!(std::fs::read(source).unwrap(), original);
+    }
 
     #[test]
     fn moves_a_legacy_library_directory() {
@@ -166,6 +329,28 @@ mod tests {
         assert_eq!(
             std::fs::read(legacy.join("library/bookmarks.json")).unwrap(),
             b"old"
+        );
+    }
+
+    #[test]
+    fn resumes_partial_tree_without_changing_existing_files() {
+        let root = tempfile::tempdir().unwrap();
+        let old = root.path().join("old");
+        let new = root.path().join("new");
+        std::fs::create_dir_all(old.join("library/meta")).unwrap();
+        std::fs::create_dir_all(new.join("library")).unwrap();
+        std::fs::write(old.join("library/meta/1.json"), b"detail").unwrap();
+        std::fs::write(old.join("library/bookmarks.json"), b"obsolete").unwrap();
+        std::fs::write(new.join("library/bookmarks.json"), b"current").unwrap();
+        assert_eq!(migrate_legacy_data(&old, &new), 1);
+        assert_eq!(migrate_legacy_data(&old, &new), 0);
+        assert_eq!(
+            std::fs::read(new.join("library/meta/1.json")).unwrap(),
+            b"detail"
+        );
+        assert_eq!(
+            std::fs::read(new.join("library/bookmarks.json")).unwrap(),
+            b"current"
         );
     }
 

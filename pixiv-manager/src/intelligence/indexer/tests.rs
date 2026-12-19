@@ -142,6 +142,8 @@ fn compatible_predictions_and_keywords_are_available_without_installed_models() 
     image(&gallery, "8/0.png", 2);
     let opts = Options {
         keywords: true,
+        tagging: true,
+        vision: Some(Pack::Base),
         ensemble: true,
         characters: true,
         ..Options::default()
@@ -195,6 +197,17 @@ fn compatible_predictions_and_keywords_are_available_without_installed_models() 
     assert_eq!(index.pages[0].tags[0].score, 0.8);
     assert_eq!(index.pages[0].embedding, [0.0, 1.0]);
 
+    shard.records.get_mut(&key).unwrap().compact = vec![0.8, 0.6];
+    shard.checkpoint(&file).unwrap();
+    let compact = load(&paths, &gallery, &Options::default()).unwrap();
+    assert_eq!(compact.vision, Some(Pack::Compact));
+    assert_eq!(compact.pages[0].embedding, [0.8, 0.6]);
+    assert!(compact.pages[0].tags.is_empty());
+    assert_eq!(
+        load(&paths, &gallery, &opts).unwrap().pages[0].embedding,
+        [1., 0.]
+    );
+
     // A rebuild interrupted before the first Base prediction hides the stale
     // vector but preserves tags, keywords, identity and the other encoder.
     let base = Options {
@@ -223,4 +236,133 @@ fn compatible_predictions_and_keywords_are_available_without_installed_models() 
     cancel.store(false, Ordering::Relaxed);
     let resumed = run(&paths, &gallery, &base, true, &cancel, |_| {}).unwrap();
     assert_eq!(resumed.pages[0].embedding, [0.6, 0.8]);
+}
+
+#[test]
+fn preview_reuse_does_not_change_dimensions_or_original() {
+    let tmp = tempfile::tempdir().unwrap();
+    let gallery = tmp.path().join("art");
+    let path = image(&gallery, "5/0.png", 1100);
+    let original = fs::read(&path).unwrap();
+    let paths = AppPaths::rooted(tmp.path().join("data"));
+    let batches = discovery::scan(&gallery, None).unwrap();
+    let source = batches
+        .iter()
+        .find_map(|batch| batch.sources.values().next())
+        .unwrap();
+    let cache = std::sync::OnceLock::new();
+    for quality in [Quality::Fast, Quality::Balanced, Quality::Original] {
+        let (dims, result) = read_image(source, Some(Pack::Base), quality, &paths, &cache).unwrap();
+        assert_eq!(dims, (1100, 3));
+        assert_eq!(result.unwrap().1, quality);
+    }
+    drop(cache);
+    let cache = crate::image::segments::Previews::open(paths.preview_dir());
+    let preview = packed_preview(&cache, &path, true).unwrap();
+    assert_eq!(image::load_from_memory(&preview).unwrap().width(), 1024);
+    let inventory = || {
+        let mut files = fs::read_dir(paths.preview_dir())
+            .unwrap()
+            .map(|f| {
+                let f = f.unwrap();
+                (f.path(), f.metadata().unwrap().modified().unwrap())
+            })
+            .collect::<Vec<_>>();
+        files.sort();
+        files
+    };
+    let before = inventory();
+    let cold = std::sync::OnceLock::new();
+    read_image(source, Some(Pack::Base), Quality::Balanced, &paths, &cold).unwrap();
+    drop(cold);
+    assert_eq!(before, inventory());
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn stale_correction_cannot_replace_new_reference() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = AppPaths::rooted(temp.path().join("data"));
+    let gallery = temp.path().join("gallery");
+    image(&gallery, "1/0.png", 4);
+    let key = PageKey { id: 1, page: 0 };
+    let fresh = Edits {
+        references: vec!["hero".into()],
+        ..Default::default()
+    };
+    edit_checked(&paths, &gallery, key, &Edits::default(), &fresh).unwrap();
+    assert!(edit_checked(&paths, &gallery, key, &Edits::default(), &Edits::default()).is_err());
+    let stored = Store::open(&paths, &gallery)
+        .unwrap()
+        .unwrap()
+        .corrections()
+        .unwrap();
+    assert_eq!(stored[&key], fresh);
+}
+
+#[test]
+fn bookmark_preview_is_an_offline_source_and_an_original_wins() {
+    use crate::{image::cache::ImageCache, io::library::BookmarkLibrary, test_util::mock_illust};
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = AppPaths::rooted(tmp.path().join("profile"));
+    let gallery = tmp.path().join("art");
+    fs::create_dir_all(&gallery).unwrap();
+    let work = mock_illust(456);
+    let url = work.image_urls.as_ref().unwrap().large.clone().unwrap();
+    let mut bookmarks = BookmarkLibrary::default();
+    bookmarks.merge(vec![work]);
+    bookmarks.save_atomic(&paths.bookmarks_file()).unwrap();
+    let mut data = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(4, 4)
+        .write_to(&mut data, image::ImageFormat::Png)
+        .unwrap();
+    ImageCache::new(paths.image_cache_dir(), 0).insert(&url, data.into_inner());
+    let opts = metadata_only();
+    let mut session = IndexSession::default();
+    let cancel = AtomicBool::new(false);
+    let result = session
+        .run(&paths, &gallery, &opts, false, &cancel, |_| {})
+        .unwrap();
+    assert_eq!(result.pages[0].width, 4);
+    assert_eq!(fs::read_dir(&gallery).unwrap().count(), 0);
+    image(&gallery, "456/0.png", 7);
+    let result = session
+        .reindex(456, &paths, &gallery, &opts, &cancel, |_| {})
+        .unwrap();
+    assert_eq!(result.pages.len(), 1);
+    assert_eq!(result.pages[0].width, 7);
+}
+
+#[test]
+fn legacy_page_edits_migrate_and_recover_independently_of_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = AppPaths::rooted(tmp.path().join("data"));
+    let gallery = tmp.path().join("art");
+    fs::create_dir_all(&gallery).unwrap();
+    let store = Store::open(&paths, &gallery).unwrap().unwrap();
+    fs::create_dir_all(store.edits.parent().unwrap()).unwrap();
+    let key = PageKey {
+        id: twitter_key(35),
+        page: 2,
+    };
+    let original = Edits {
+        references: vec!["alice".into()],
+        remove: vec!["hat".into()],
+        ..Default::default()
+    };
+    let old = std::collections::BTreeMap::from([(key, original.clone())]);
+    storage::save(&store.edits, &old).unwrap();
+    crate::io::migrate::run_startup_migrations(&paths);
+    assert_eq!(store.corrections().unwrap(), old);
+    edit(&paths, &gallery, key, &Edits::default()).unwrap();
+    assert!(store.corrections().unwrap().is_empty());
+    fs::write(
+        store.edits.with_extension("store").join("current"),
+        b"incomplete",
+    )
+    .unwrap();
+    assert!(crate::io::report::verify(&paths).is_err());
+    crate::io::report::maintain(&paths, true).unwrap();
+    assert_eq!(store.corrections().unwrap(), old);
+    crate::io::report::verify(&paths).unwrap();
 }

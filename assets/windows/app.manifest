@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <!-- asInvoker: the app never needs administrator rights.
-     PerMonitorV2: winit/iced handle WM_DPICHANGED; without it Windows
+     PerMonitorV2: GPUI handles WM_DPICHANGED; without it Windows
      bitmap-stretches the window on scaled displays.
      longPathAware: gallery paths beyond MAX_PATH. -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">

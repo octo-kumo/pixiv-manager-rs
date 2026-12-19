@@ -1,8 +1,4 @@
 name: Release
-
-# Runs after CI succeeds on master. The version is computed once and every
-# platform build uses it with the same commit; a single publish job creates the
-# release and fails if any platform artifact is missing.
 on:
   workflow_run:
     workflows: [CI]
@@ -10,9 +6,14 @@ on:
     branches: [master]
 
 permissions:
-  contents: write
+  contents: read
 
+# Serialize version selection through publication.
 concurrency: release
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
 
 jobs:
   version:
@@ -20,7 +21,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
-      sha: ${{ steps.version.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,164 +29,107 @@ jobs:
       - name: Determine version
         id: version
         run: |
-          base=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([0-9]+\.[0-9]+)\.[0-9]+".*/\1/')
-          last=$(git tag -l "v${base}.*" | sed -E 's/.*\.([0-9]+)$/\1/' | sort -n | tail -1)
-          echo "version=${base}.$(( ${last:--1} + 1 ))" >> "$GITHUB_OUTPUT"
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          # Use the workspace version as a floor and keep auto-incrementing patches.
+          current=$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' Cargo.toml)
+          test -n "$current"
+          base=${current%.*}
+          patch=${current##*.}
+          if [[ -n $(git tag --points-at HEAD -l "v$base.*") ]]; then
+            echo "This commit has already been tagged."
+            exit 0
+          fi
+          last=$(git tag -l "v$base.*" | sed -nE 's/^v[0-9]+\.[0-9]+\.([0-9]+)$/\1/p' | sort -n | tail -1)
+          if [[ -n "$last" ]] && (( last >= patch )); then patch=$((last + 1)); fi
+          echo "version=$base.$patch" >> "$GITHUB_OUTPUT"
 
-  linux:
+  build:
     needs: version
-    runs-on: ubuntu-latest
+    if: needs.version.outputs.version != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: x86_64-linux
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            platform: x86_64-windows
+            target: x86_64-pc-windows-msvc
+          - os: macos-latest
+            platform: aarch64-macos
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      NAME: pixiv-manager-${{ needs.version.outputs.version }}-${{ matrix.platform }}
+      BIN: target/${{ matrix.target }}/release
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.version.outputs.sha }}
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Stamp version
-        # Cargo.lock records workspace versions, so refresh it before --locked.
-        run: |
-          sed -i -E '0,/^version = .*/s//version = "${{ needs.version.outputs.version }}"/' Cargo.toml
-          cargo update -p pixiv-manager -p pixivj-rs
-      - run: cargo build --release --workspace --locked
-      - name: Package
-        run: |
-          name=pixiv-manager-${{ needs.version.outputs.version }}-x86_64-linux
-          mkdir "$name"
-          cp target/release/pixiv-manager target/release/pixiv-manager-cli README.md "$name"/
-          tar czf "$name.tar.gz" "$name"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: linux
-          path: pixiv-manager-*-x86_64-linux.tar.gz
-          if-no-files-found: error
-
-  windows:
-    needs: version
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.version.outputs.sha }}
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-      - name: Stamp version
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - uses: ./.github/actions/setup
+      - name: Stamp workspace packages and build
         shell: bash
         run: |
-          sed -i -E '0,/^version = .*/s//version = "${{ needs.version.outputs.version }}"/' Cargo.toml
-          cargo update -p pixiv-manager -p pixivj-rs
-      - run: cargo build --release --workspace --locked --target x86_64-pc-windows-msvc
-      - name: Verify portable runtime
-        # The zip must run on a clean Windows install without the Visual C++
-        # Redistributable (VCRUNTIME140.dll); .cargo/config.toml links the
-        # static CRT, and this catches a regression before packaging.
+          # Only the workspace versions change. Keep every dependency locked.
+          sed -i.bak -E "/^\[workspace.package\]/,/^\[workspace.dependencies\]/s/^version = .*/version = \"$VERSION\"/" Cargo.toml
+          sed -i.bak -E "/^name = \"(pixiv-manager|pixivj-rs)\"$/,/^version = /s/^version = .*/version = \"$VERSION\"/" Cargo.lock
+          cargo build --release --workspace --locked --target ${{ matrix.target }}
+          test "$("$BIN/pixiv-manager-cli" --version)" = "pixiv-manager $VERSION"
+      - name: Package Unix executables
+        if: runner.os != 'Windows'
+        run: |
+          mkdir "$NAME"
+          cp "$BIN"/pixiv-manager "$BIN"/pixiv-manager-cli README.md "$NAME"/
+          tar czf "$NAME.tar.gz" "$NAME"
+      - name: Verify portable runtime and package Windows executables
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          ./scripts/check-windows-runtime.ps1 `
-            target/x86_64-pc-windows-msvc/release/pixiv-manager.exe `
-            target/x86_64-pc-windows-msvc/release/pixiv-manager-cli.exe
-      - name: Package
-        shell: pwsh
-        run: |
-          $name = "pixiv-manager-${{ needs.version.outputs.version }}-x86_64-windows"
-          New-Item -ItemType Directory -Force $name | Out-Null
-          Copy-Item "target/x86_64-pc-windows-msvc/release/pixiv-manager.exe" $name
-          Copy-Item "target/x86_64-pc-windows-msvc/release/pixiv-manager-cli.exe" $name
-          Copy-Item README.md $name
-          Compress-Archive -Path "$name/*" -DestinationPath "$name.zip"
+          $gui = "$env:BIN/pixiv-manager.exe"
+          $cli = "$env:BIN/pixiv-manager-cli.exe"
+          ./scripts/check-windows-runtime.ps1 $gui $cli
+          Compress-Archive -Path $gui, $cli, README.md -DestinationPath "$env:NAME.zip"
       - uses: actions/upload-artifact@v4
         with:
-          name: windows
-          path: pixiv-manager-*-x86_64-windows.zip
+          name: ${{ matrix.platform }}
+          path: ${{ env.NAME }}.${{ runner.os == 'Windows' && 'zip' || 'tar.gz' }}
           if-no-files-found: error
-
-  macos:
-    needs: version
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.version.outputs.sha }}
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin
-      - name: Stamp version
-        run: |
-          sed -i -E '0,/^version = .*/s//version = "${{ needs.version.outputs.version }}"/' Cargo.toml
-          cargo update -p pixiv-manager -p pixivj-rs
-      - run: cargo build --release --workspace --locked --target aarch64-apple-darwin
-      - name: Package
-        run: |
-          name=pixiv-manager-${{ needs.version.outputs.version }}-aarch64-macos
-          mkdir "$name"
-          cp target/aarch64-apple-darwin/release/pixiv-manager \
-             target/aarch64-apple-darwin/release/pixiv-manager-cli \
-             README.md "$name"/
-          tar czf "$name.tar.gz" "$name"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: macos
-          path: pixiv-manager-*-aarch64-macos.tar.gz
-          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
 
   publish:
-    needs: [version, linux, windows, macos]
+    needs: [version, build]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
-      - name: Verify artifacts
+      - name: Verify archives and generate checksums
+        working-directory: dist
         run: |
           set -euo pipefail
-          version="${{ needs.version.outputs.version }}"
-          linux="pixiv-manager-${version}-x86_64-linux.tar.gz"
-          windows="pixiv-manager-${version}-x86_64-windows.zip"
-          macos="pixiv-manager-${version}-aarch64-macos.tar.gz"
-          for artifact in "$linux" "$windows" "$macos"; do
-            test -f "dist/${artifact}" || { echo "::error::missing ${artifact}"; exit 1; }
+          for platform in x86_64-linux aarch64-macos; do
+            name="pixiv-manager-$VERSION-$platform"
+            tar tzf "$name.tar.gz" > "$RUNNER_TEMP/contents"
+            for entry in pixiv-manager pixiv-manager-cli README.md; do
+              grep -Fxq "$name/$entry" "$RUNNER_TEMP/contents"
+            done
           done
-          unzip -Z1 "dist/${windows}" | sort > /tmp/zip-contents.txt
+          unzip -Z1 "pixiv-manager-$VERSION-x86_64-windows.zip" > "$RUNNER_TEMP/contents"
           for entry in pixiv-manager.exe pixiv-manager-cli.exe README.md; do
-            grep -qx "${entry}" /tmp/zip-contents.txt || { echo "::error::${windows} is missing ${entry}"; exit 1; }
+            grep -Fxq "$entry" "$RUNNER_TEMP/contents"
           done
-          ls -l dist
-      - name: Checksums
-        run: |
-          cd dist
-          sha256sum pixiv-manager-*.tar.gz pixiv-manager-*.zip > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-      - name: Verify release contents
-        run: |
-          set -euo pipefail
-          version="${{ needs.version.outputs.version }}"
-          expected=$(printf '%s\n' \
-            "pixiv-manager-${version}-x86_64-linux.tar.gz" \
-            "pixiv-manager-${version}-x86_64-windows.zip" \
-            "pixiv-manager-${version}-aarch64-macos.tar.gz" \
-            "SHA256SUMS.txt" | sort)
-          actual=$(cd dist && ls -A | sort)
-          if [ "${actual}" != "${expected}" ]; then
-            echo "::error::unexpected files in dist/"
-            diff <(echo "${expected}") <(echo "${actual}") || true
-            exit 1
-          fi
-          echo "release will contain exactly:"
-          echo "${actual}"
+          diff <(printf '%s\n' "pixiv-manager-$VERSION-"{aarch64-macos.tar.gz,x86_64-linux.tar.gz,x86_64-windows.zip} | sort) <(ls -A | sort)
+          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-          # `gh` infers the repository from a checkout; this job deliberately has
-          # none, so the repository is always passed explicitly.
           GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          repo="${{ github.repository }}"
-          tag="v${{ needs.version.outputs.version }}"
-          test -n "${repo}" || { echo "::error::github.repository is empty"; exit 1; }
-          gh release create "${tag}" dist/* \
-            --repo "${repo}" \
-            --target "${{ needs.version.outputs.sha }}" \
-            --title "${tag}" \
-            --generate-notes
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: gh release create "v$VERSION" dist/* --target "$SHA" --title "v$VERSION" --generate-notes

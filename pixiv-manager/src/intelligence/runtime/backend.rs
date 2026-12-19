@@ -15,6 +15,9 @@ use std::{
 struct LoadedLibrary {
     path: PathBuf,
     cpu_only: bool,
+    // ort allows only one environment per process, even after all jobs end.
+    // Keep it alive and share its handle across indexing and search.
+    environment: Option<Environment>,
 }
 
 static LIBRARY: Mutex<Option<LoadedLibrary>> = Mutex::new(None);
@@ -23,7 +26,7 @@ fn initialize(paths: &AppPaths, requested: Backend) -> Result<Environment, Strin
     let mut library = LIBRARY
         .lock()
         .map_err(|_| "Restart after a runtime initialization failure")?;
-    if let Some(loaded) = library.as_mut() {
+    let loaded = if let Some(loaded) = library.as_mut() {
         // Every supported runtime includes the CPU provider. Auto can probe the
         // loaded library, even if a different package has since been installed.
         if !matches!(requested, Backend::Cpu | Backend::Auto)
@@ -42,6 +45,7 @@ fn initialize(paths: &AppPaths, requested: Backend) -> Result<Environment, Strin
             inference::prepare(paths, &loaded.path, requested)?;
             loaded.cpu_only = false;
         }
+        loaded
     } else {
         let load = |path: &Path, requested| {
             inference::prepare(paths, path, requested)?;
@@ -62,12 +66,21 @@ fn initialize(paths: &AppPaths, requested: Backend) -> Result<Environment, Strin
             path = cpu;
             cpu_only = true;
         }
-        *library = Some(LoadedLibrary { path, cpu_only });
+        library.insert(LoadedLibrary {
+            path,
+            cpu_only,
+            environment: None,
+        })
+    };
+    if let Some(environment) = &loaded.environment {
+        return Ok(environment.clone());
     }
-    ort::init()
+    let environment = ort::init()
         .with_telemetry(false)
         .build()
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    loaded.environment = Some(environment.clone());
+    Ok(environment)
 }
 
 fn register<E: ExecutionProvider>(builder: &mut SessionBuilder, provider: E) -> Result<(), String> {
@@ -175,5 +188,23 @@ impl Runtime {
 
     pub(super) fn session(&mut self, path: &Path) -> Result<Session, String> {
         self.select(|mut builder| builder.commit_from_file(path).map_err(|e| e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires ORT_DYLIB_PATH pointing to ONNX Runtime 1.23+"]
+    fn resume_after_dropping_runtime_and_open_cpu_query() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = AppPaths::rooted(root.path().into());
+        let backend = Runtime::new(&paths, Backend::Auto).unwrap().backend();
+        eprintln!("Resuming with {backend:?}");
+        let resumed = Runtime::new(&paths, backend).unwrap();
+        let query = Runtime::new(&paths, Backend::Cpu).unwrap();
+        assert_eq!(resumed.backend(), backend);
+        assert_eq!(query.backend(), Backend::Cpu);
     }
 }

@@ -1,5 +1,10 @@
 pub async fn run(show: bool, set: Option<String>) {
-    let mut settings = crate::io::config::load_config().unwrap_or_default();
+    let mut settings = crate::io::config::try_load_config()
+        .unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(1)
+        })
+        .unwrap_or_default();
 
     if let Some(ref kv) = set {
         let (key, value) = match kv.split_once('=') {
@@ -10,7 +15,7 @@ pub async fn run(show: bool, set: Option<String>) {
             }
         };
 
-        match key.trim() {
+        settings = crate::io::config::update_config(|settings| match key.trim() {
             "refresh_token" => {
                 if value.is_empty() {
                     eprintln!("refresh_token cannot be empty");
@@ -28,6 +33,13 @@ pub async fn run(show: bool, set: Option<String>) {
                     std::process::exit(1);
                 }
             },
+            "image_cache_mib" => match value.parse::<u64>() {
+                Ok(n) => settings.image_cache_mib = n,
+                Err(_) => {
+                    eprintln!("image_cache_mib must be a non-negative integer");
+                    std::process::exit(1)
+                }
+            },
             "proxy" => {
                 if value.is_empty() {
                     settings.proxy = None;
@@ -37,14 +49,17 @@ pub async fn run(show: bool, set: Option<String>) {
             }
             _ => {
                 eprintln!(
-                    "Unknown config key '{}'. Valid keys: refresh_token, gallery_path, grid_size, proxy",
+                    "Unknown config key '{}'. Valid keys include refresh_token, gallery_path, \
+                     grid_size, image_cache_mib and proxy",
                     key.trim()
                 );
                 std::process::exit(1);
             }
-        }
-
-        crate::io::config::save_config(&settings);
+        })
+        .unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(1)
+        });
         // Never echo the refresh token itself — it lands in the terminal and
         // shell history. Scripts should set it via the PIXIV_REFRESH_TOKEN env
         // var, or read it from the config file directly.
@@ -76,6 +91,7 @@ pub async fn run(show: bool, set: Option<String>) {
                 .unwrap_or_else(|| "<not set>".to_string())
         );
         println!("  grid_size:     {}", settings.grid_size);
+        println!("  image_cache_mib: {}", settings.image_cache_mib);
         println!(
             "  proxy:         {}",
             settings.proxy.as_deref().unwrap_or("<not set>")

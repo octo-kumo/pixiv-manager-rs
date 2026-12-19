@@ -58,6 +58,17 @@ pub fn canonical(tag: &str) -> String {
     }
 }
 
+pub(crate) fn tag_prefix(prefix: &str) -> impl Iterator<Item = &'static str> + '_ {
+    let mut names: Vec<_> = dictionary()
+        .translations
+        .keys()
+        .copied()
+        .filter(|key| key.starts_with(prefix))
+        .collect();
+    names.sort_unstable_by_key(|name| (name.len(), *name));
+    names.into_iter().take(6)
+}
+
 pub fn display(tag: &str) -> String {
     let english = tag.replace('_', " ");
     match dictionary().translations.get(tag) {

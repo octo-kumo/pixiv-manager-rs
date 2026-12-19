@@ -30,6 +30,29 @@ const SIGLIP_TOKENIZER: Member = Member {
 
 pub(super) const MODELS: &[Model] = &[
     Model {
+        pack: Pack::Compact,
+        directory: "compact",
+        title: "SigLIP 2 Compact 224 INT8 · semantic search",
+        repository: "onnx-community/siglip2-base-patch16-224-ONNX",
+        license: "Apache-2.0",
+        revision: "dedd1e35000301332db9d8d769b3c0f9d5af72ad",
+        files: &[
+            Member {
+                name: "vision.onnx",
+                remote: "onnx/vision_model_int8.onnx",
+                size: 94_553_333,
+                sha256: "0dd31785a2713f1113ef2272472165c69d580473dae38d7b47568ac587795e70",
+            },
+            Member {
+                name: "text.onnx",
+                remote: "onnx/text_model_int8.onnx",
+                size: 283_438_275,
+                sha256: "3a0603d3a00c05a80a6ded4743c16aaac7b1e62cdcc7e362e7ce418659b96400",
+            },
+            SIGLIP_TOKENIZER,
+        ],
+    },
+    Model {
         pack: Pack::Haruka,
         directory: "haruka",
         title: "Haruka Large · anime tags",

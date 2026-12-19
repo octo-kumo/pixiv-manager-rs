@@ -94,10 +94,16 @@ fn transforms_path() -> PathBuf {
 
 /// Load the saved transforms (missing/corrupt → empty).
 pub fn load() -> HashMap<u64, ViewTransform> {
-    std::fs::read_to_string(transforms_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+    crate::io::blocks::load(&transforms_path())
+        .unwrap_or_else(|e| {
+            log::error!("[viewer] {e}");
+            None
+        })
         .unwrap_or_default()
+}
+
+pub fn edit(id: u64, change: impl FnOnce(&mut ViewTransform)) -> Result<ViewTransform, String> {
+    crate::io::blocks::update_map(&transforms_path(), id, change, ViewTransform::is_identity)
 }
 
 /// Persist the transforms (identity entries are dropped). Best-effort.
@@ -106,11 +112,12 @@ pub fn load() -> HashMap<u64, ViewTransform> {
 /// (the old `write tmp; rename` sequence failed there whenever the
 /// destination already existed).
 pub fn save(transforms: &HashMap<u64, ViewTransform>) {
-    let kept: BTreeMap<&u64, &ViewTransform> = transforms
+    let kept: HashMap<u64, ViewTransform> = transforms
         .iter()
         .filter(|(_, t)| !t.is_identity())
+        .map(|(&id, t)| (id, t.clone()))
         .collect();
-    if let Err(e) = crate::io::save_json_compact_atomic(&kept, &transforms_path()) {
+    if let Err(e) = crate::io::blocks::save(&transforms_path(), &kept) {
         log::warn!("[viewer_tools] save failed: {e}");
     }
 }

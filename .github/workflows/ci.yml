@@ -1,8 +1,15 @@
 name: CI
-on: [push, pull_request]
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
   RUST_BACKTRACE: 1
 
 concurrency:
@@ -12,64 +19,41 @@ concurrency:
 jobs:
   format:
     runs-on: ubuntu-latest
+    outputs:
+      runners: ${{ steps.platforms.outputs.runners }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          fetch-depth: 0
+      - name: Select test platforms
+        id: platforms
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # Compare the full push or PR merge, including deletions. If the base
+          # is unavailable (new branch or force push), run both suites.
+          if git diff --quiet "$BASE" HEAD -- pixiv-manager/src/{io,platform}/ \
+              pixiv-manager/src/core.rs pixiv-manager/build.rs .cargo/ assets/windows/; then
+            echo 'runners=["ubuntu-latest"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'runners=["ubuntu-latest","windows-latest"]' >> "$GITHUB_OUTPUT"
+          fi
       - run: cargo fmt --check
 
-  clippy:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --workspace --locked -- -D warnings
-
   test:
+    needs: format
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ fromJSON(needs.format.outputs.runners) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      # aws-lc-sys needs CMake + NASM on Windows; checking them makes a runner
-      # image change fail with a clear message instead of a cryptic compiler log.
-      - name: Verify Windows C toolchain
-        if: runner.os == 'Windows'
-        run: |
-          cmake --version
-          nasm -v
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --locked
-
-  release-build:
-    needs: [test]
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --workspace --locked
-      - name: Verify binaries (unix)
-        if: runner.os != 'Windows'
-        run: ./target/release/pixiv-manager-cli --version
-      - name: Verify binaries (windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          .\target\release\pixiv-manager-cli.exe --version
-          # .cargo/config.toml links the static MSVC CRT; fail if the release
-          # binaries would need VCRUNTIME140.dll on a clean Windows install.
-          .\scripts\check-windows-runtime.ps1 `
-            .\target\release\pixiv-manager.exe `
-            .\target\release\pixiv-manager-cli.exe
+      - uses: ./.github/actions/setup
+      # Avoid optimizing the full GUI dependency tree for disposable test builds.
+      - name: Clippy
+        if: runner.os == 'Linux'
+        run: cargo clippy --workspace --locked --config 'profile.dev.package."*".opt-level=0' -- -D warnings
+      - name: Test
+        shell: bash
+        run: cargo test --workspace --locked --config 'profile.test.package."*".opt-level=0'

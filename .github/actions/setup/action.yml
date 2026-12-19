@@ -1,0 +1,29 @@
+name: Set up Rust build
+description: Prepare the pinned toolchain, native dependencies and Cargo cache
+runs:
+  using: composite
+  steps:
+    - name: Use the workspace rust-toolchain
+      shell: bash
+      run: rustc --version
+    - name: Install GPUI build dependencies
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
+          libfontconfig1-dev libxcb1-dev libxcb-xkb-dev libxcb-xfixes0-dev libxcb-render0-dev
+    - name: Verify Windows C toolchain
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        cmake --version
+        nasm -v
+    - name: Ensure Metal compiler is available
+      if: runner.os == 'macOS'
+      shell: bash
+      run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+    - uses: Swatinem/rust-cache@v2
+      with:
+        save-if: ${{ github.ref == 'refs/heads/master' }}

@@ -82,6 +82,10 @@ pub fn parse_netscape(text: &str) -> Result<BilibiliCredentials, BilibiliError> 
         if fields.len() < 7 {
             continue;
         }
+        let domain = fields[0].trim_start_matches('.').to_ascii_lowercase();
+        if domain != "bilibili.com" && !domain.ends_with(".bilibili.com") {
+            continue;
+        }
         let name = fields[5];
         let value = fields[6].trim_matches('"');
         match name {
@@ -141,6 +145,14 @@ mod tests {
         assert!(!c.can_write(), "no bili_jct means read-only");
     }
 
+    #[test]
+    fn never_forward_unrelated_browser_domains() {
+        let text = format!("{SAMPLE}\nother.example\tTRUE\t/\tTRUE\t1\tother_account\tvalue\n");
+        assert!(!parse_netscape(&text)
+            .unwrap()
+            .cookie_header
+            .contains("other_account"));
+    }
     #[test]
     fn missing_session_is_an_error() {
         let text = ".bilibili.com\tTRUE\t/\tTRUE\t1\tDedeUserID\t42\n";

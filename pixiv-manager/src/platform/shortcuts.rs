@@ -1,19 +1,11 @@
 //! The platform's primary shortcut modifier and its label.
 
-use iced::keyboard::Modifiers;
-
-/// Control on Linux/Windows, Command on macOS.
-///
-/// Deliberately not "Ctrl or Command" on macOS: binding both would shadow
-/// Control-based bindings the platform reserves for text editing.
-pub fn primary_modifier(modifiers: Modifiers) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        modifiers.logo()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        modifiers.control()
+/// Platform key flags from an independent window toolkit.
+pub fn primary_key(control: bool, platform: bool) -> bool {
+    if cfg!(target_os = "macos") {
+        platform
+    } else {
+        control
     }
 }
 
@@ -41,23 +33,22 @@ mod tests {
     #[test]
     fn primary_modifier_is_ctrl_off_macos() {
         #[cfg(not(target_os = "macos"))]
-        assert!(primary_modifier(Modifiers::CTRL));
+        assert!(primary_key(true, false));
         #[cfg(target_os = "macos")]
-        assert!(!primary_modifier(Modifiers::CTRL));
+        assert!(!primary_key(true, false));
     }
 
     #[test]
     fn primary_modifier_is_command_on_macos() {
         #[cfg(target_os = "macos")]
-        assert!(primary_modifier(Modifiers::LOGO));
+        assert!(primary_key(false, true));
         #[cfg(not(target_os = "macos"))]
-        assert!(!primary_modifier(Modifiers::LOGO));
+        assert!(!primary_key(false, true));
     }
 
     #[test]
     fn no_modifiers_is_never_primary() {
-        assert!(!primary_modifier(Modifiers::NONE));
-        assert!(!primary_modifier(Modifiers::SHIFT | Modifiers::ALT));
+        assert!(!primary_key(false, false));
     }
 
     #[test]

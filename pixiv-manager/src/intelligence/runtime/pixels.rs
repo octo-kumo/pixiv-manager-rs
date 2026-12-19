@@ -24,10 +24,10 @@ impl Transform {
                 mean: [0.485, 0.456, 0.406],
                 std: [0.229, 0.224, 0.225],
             },
-            Pack::Pixai | Pack::Base | Pack::Large => Self {
+            Pack::Pixai | Pack::Compact | Pack::Base | Pack::Large => Self {
                 side: match pack {
                     Pack::Pixai => 1008,
-                    Pack::Base => 224,
+                    Pack::Compact | Pack::Base => 224,
                     _ => 384,
                 },
                 padding: (pack == Pack::Pixai).then_some(0),

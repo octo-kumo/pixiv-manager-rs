@@ -24,6 +24,15 @@ pub const PIXIV_CDN_REFERER: &str = "https://app-api.pixiv.net/";
 pub const BILIBILI_REFERER: &str = "https://www.bilibili.com/";
 
 impl Provider {
+    /// Monochrome marks for the compact gallery overlay.
+    pub fn gallery_icon(self) -> &'static [u8] {
+        match self {
+            Provider::Pixiv => br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M2 8C6 3 11 1 16 2C26 4 24 19 10 17V22H6V9L10 7V14C20 16 22 4 14 5C10 5 7 7 4 10Z"/></svg>"#,
+            Provider::Twitter => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"><path d="M23 4.8Q21.8 5.4 20.4 5.5Q21.9 4.5 22.4 3Q21.1 3.8 19.5 4.1C16.3 0.9 10.7 3.9 11.8 8.5Q6.1 8.2 2.4 3.8Q0.4 7.3 3.8 9.8Q2.7 9.8 1.8 9.3Q1.9 13 5.5 13.8Q4.4 14.1 3.4 13.9Q4.6 17 7.7 17.1Q4.7 19.5 1 19Q4.2 21 8 21C16.6 21 21.1 13.8 21 7.1Q22.3 6 23 4.8Z"/></svg>"#,
+            Provider::Bilibili => br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke="black" fill="none" stroke-width="2.4" stroke-linecap="round"><rect x="2" y="6" width="20" height="15" rx="4"/><path d="M7 2L11 6M17 2L13 6M8 12V15M16 12V15"/></svg>"#,
+        }
+    }
+
     /// Short badge shown on gallery tiles for non-Pixiv items.
     pub fn badge(self) -> Option<&'static str> {
         match self {
@@ -52,6 +61,19 @@ impl Provider {
         }
     }
 
+    pub(crate) fn image_request(
+        self,
+        http: &reqwest::Client,
+        url: &str,
+    ) -> reqwest::RequestBuilder {
+        let (user_agent, referer) = self.image_headers();
+        let req = http.get(url).header("User-Agent", user_agent);
+        match referer {
+            Some(referer) => req.header("Referer", referer),
+            None => req,
+        }
+    }
+
     /// Tooltip for the "copy URL" action.
     pub fn copy_url_tip(self) -> &'static str {
         match self {
@@ -70,6 +92,16 @@ impl Provider {
                 .and_then(crate::twitter::convert::tweet_web_url)
                 .unwrap_or_else(|| format!("https://x.com/i/status/{native}")),
             Provider::Bilibili => format!("https://t.bilibili.com/{native}"),
+        }
+    }
+
+    /// The public profile for a namespaced author id.
+    pub fn artist_url(self, id: u64) -> String {
+        let native = native_id(id);
+        match self {
+            Provider::Pixiv => format!("https://www.pixiv.net/en/users/{native}"),
+            Provider::Twitter => format!("https://x.com/i/user/{native}"),
+            Provider::Bilibili => format!("https://space.bilibili.com/{native}"),
         }
     }
 

@@ -109,12 +109,21 @@ impl AppPaths {
         self.library_dir().join("local-search")
     }
 
+    /// Early versions kept an array of illustrations next to config.toml.
+    pub fn legacy_bookmarks_file(&self) -> PathBuf {
+        self.config_dir.join("bookmarks.json")
+    }
+
     pub fn bookmarks_file(&self) -> PathBuf {
         self.library_dir().join("bookmarks.json")
     }
 
     pub fn download_queue_file(&self) -> PathBuf {
         self.library_dir().join("download_queue.json")
+    }
+
+    pub fn searches_file(&self) -> PathBuf {
+        self.library_dir().join("searches.bin")
     }
 
     pub fn colors_file(&self) -> PathBuf {
@@ -127,6 +136,10 @@ impl AppPaths {
 
     pub fn viewer_transforms_file(&self) -> PathBuf {
         self.library_dir().join("viewer_transforms.json")
+    }
+
+    pub fn preview_dir(&self) -> PathBuf {
+        self.cache_dir.join("previews")
     }
 
     pub fn image_cache_dir(&self) -> PathBuf {
@@ -147,6 +160,9 @@ impl AppPaths {
 
     /// Default download location when the user has not chosen one.
     pub fn default_gallery_dir(&self) -> PathBuf {
+        if cfg!(feature = "test-util") {
+            return self.data_dir.join("pixiv");
+        }
         dirs::picture_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("pixiv")
@@ -155,6 +171,9 @@ impl AppPaths {
     /// Data roots used before the explicit `data/` component was introduced.
     /// Empty on platforms whose layout never changed.
     pub fn legacy_data_roots(&self) -> Vec<PathBuf> {
+        if self.config_dir == self.data_dir {
+            return Vec::new();
+        }
         if self.data_dir.file_name().and_then(|n| n.to_str()) != Some("data") {
             return Vec::new();
         }

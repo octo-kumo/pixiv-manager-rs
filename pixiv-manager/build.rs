@@ -1,6 +1,6 @@
-//! Embeds Windows executable resources: icon, VERSIONINFO and manifest.
+//! Release ELF layout and Windows executable resources.
 //!
-//! Skipped for non-Windows targets, and for cross `cargo check` runs without a
+//! Windows resources are skipped for cross `cargo check` runs without a
 //! resource compiler (`PIXIV_MANAGER_SKIP_WINRESOURCES=1`).
 
 use std::env;
@@ -12,6 +12,31 @@ fn main() {
     println!("cargo:rerun-if-changed=../assets/icons/pixiv-manager.ico");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=PIXIV_MANAGER_SKIP_WINRESOURCES");
+
+    println!("cargo:rerun-if-env-changed=CARGO_PROFILE_RELEASE_PANIC");
+    if env::var("TARGET").as_deref() == Ok("x86_64-unknown-linux-gnu")
+        && env::var("PROFILE").as_deref() == Ok("release")
+        && env::var("DEBUG").as_deref() == Ok("false")
+        && env::var_os("CARGO_FEATURE_PROFILING").is_none()
+        && env::var("CARGO_PROFILE_RELEASE_PANIC").as_deref() != Ok("unwind")
+    {
+        println!("cargo:rerun-if-changed=release-linux.ld");
+        let root = env::var("CARGO_MANIFEST_DIR").unwrap();
+        println!("cargo:rustc-link-arg-bins=-Wl,-T,{root}/release-linux.ld");
+        // RELR stores runs of relative relocations as a bitmap. Only use
+        // it on native builds whose dynamic loader supports that ELF tag.
+        if env::var("HOST") == env::var("TARGET")
+            && std::process::Command::new("getconf")
+                .arg("GNU_LIBC_VERSION")
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .and_then(|v| v.trim().strip_prefix("glibc 2.")?.parse::<u32>().ok())
+                .is_some_and(|minor| minor >= 36)
+        {
+            println!("cargo:rustc-link-arg-bins=-Wl,-z,pack-relative-relocs");
+        }
+    }
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -54,8 +79,12 @@ fn embed(binary: &str, description: &str, icon: Option<&str>, manifest: &str, ve
     if let Some(icon) = icon {
         res.set_icon(icon);
     }
-    res.set_manifest(manifest)
-        .set("ProductName", "Pixiv Manager")
+    // GPUI already links its per-monitor DPI manifest into the GUI.
+    // Linking a second resource with the same ID fails with LNK1123.
+    if icon.is_none() {
+        res.set_manifest(manifest);
+    }
+    res.set("ProductName", "Pixiv Manager")
         .set("FileDescription", description)
         .set("OriginalFilename", &format!("{binary}.exe"))
         .set("InternalName", binary)

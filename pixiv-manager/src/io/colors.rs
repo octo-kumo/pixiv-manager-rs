@@ -10,11 +10,24 @@ pub fn colors_path() -> PathBuf {
 /// Load the persisted color map (missing/corrupt → empty). Entries with an
 /// empty palette are dropped — an empty palette means "not yet extracted".
 pub fn load_colors() -> HashMap<u64, Vec<[u8; 3]>> {
-    let map: HashMap<u64, Vec<[u8; 3]>> = match std::fs::read_to_string(colors_path()) {
-        Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
-        Err(_) => HashMap::new(),
-    };
+    let map: HashMap<u64, Vec<[u8; 3]>> = super::blocks::load(&colors_path())
+        .unwrap_or_else(|e| {
+            log::warn!("[colors] {e}");
+            None
+        })
+        .unwrap_or_default();
     map.into_iter().filter(|(_, p)| !p.is_empty()).collect()
+}
+
+pub(crate) fn merge(colors: Vec<(u64, Vec<[u8; 3]>)>) -> Result<(), String> {
+    if colors.is_empty() {
+        return Ok(());
+    }
+    let path = colors_path();
+    let _lock = super::blocks::lock(&path.with_extension("edits"))?;
+    let mut all: HashMap<u64, Vec<[u8; 3]>> = super::blocks::load(&path)?.unwrap_or_default();
+    all.extend(colors);
+    super::blocks::save(&path, &all)
 }
 
 /// Save the color map atomically through the shared writer.
@@ -22,7 +35,7 @@ pub fn load_colors() -> HashMap<u64, Vec<[u8; 3]>> {
 /// Best effort: a failed colour save must never take the app down, it only
 /// costs the user the (recomputable) palettes.
 pub fn save_colors(palettes: &HashMap<u64, Vec<[u8; 3]>>) {
-    if let Err(e) = crate::io::save_json_compact_atomic(palettes, &colors_path()) {
+    if let Err(e) = super::blocks::save(&colors_path(), palettes) {
         log::warn!("[colors] save failed: {e}");
     }
 }

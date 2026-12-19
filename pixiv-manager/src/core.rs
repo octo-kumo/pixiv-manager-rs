@@ -240,6 +240,87 @@ pub fn scan_local_illusts(
     (illusts, dirs)
 }
 
+pub type DownloadFiles = std::collections::HashMap<u64, std::collections::BTreeMap<usize, PathBuf>>;
+
+/// Inventory the same pages as the indexer. A legacy title directory can
+/// coexist with its modern replacement and still contain unique pages.
+pub fn download_inventory(gallery: &Path) -> std::io::Result<(Vec<Illustration>, DownloadFiles)> {
+    use std::collections::HashMap;
+    let mut files = DownloadFiles::new();
+    let mut titles = HashMap::new();
+    let entries = match std::fs::read_dir(gallery) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((vec![], files)),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(id) = download_id(&name) else {
+            continue;
+        };
+        let title = dir_title(&name);
+        if !title.is_empty() {
+            titles.entry(id).or_insert_with(|| title.to_owned());
+        }
+        let pages = match download_pages(&entry.path(), id) {
+            Ok(pages) => pages,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        for (page, path) in pages {
+            let slots = files.entry(id).or_default();
+            if slots.get(&page).map_or(true, |old| path < *old) {
+                slots.insert(page, path);
+            }
+        }
+    }
+    let mut works: Vec<_> = files
+        .iter()
+        .map(|(&id, pages)| {
+            let newest = pages
+                .values()
+                .filter_map(|p| p.metadata().ok()?.modified().ok())
+                .max()
+                .map(chrono::DateTime::<chrono::Utc>::from);
+            let title = titles.remove(&id).unwrap_or_else(|| {
+                format!(
+                    "{} {}",
+                    crate::media::provider_of(id).label(),
+                    crate::media::native_id(id)
+                )
+            });
+            let mut work = Illustration::local(id, title, newest);
+            work.page_count = Some(pages.len() as i32);
+            work
+        })
+        .collect();
+    works.sort_by_key(|w| (std::cmp::Reverse(w.create_date), w.id));
+    Ok((works, files))
+}
+
+/// Preserve page indices even when a provider omits an original URL.
+pub fn original_url(work: &Illustration, page: usize) -> Option<&str> {
+    work.meta_pages
+        .get(page)
+        .and_then(|p| p.image_urls.original.as_deref())
+        .or_else(|| {
+            if page == 0 {
+                work.meta_single_page
+                    .as_ref()?
+                    .original_image_url
+                    .as_deref()
+            } else {
+                None
+            }
+        })
+        .filter(|url| !url.is_empty())
+}
+
 /// The original-URL for every page of an illust, in page order. Falls back to
 /// the largest available single image when pagination metadata is absent.
 pub fn collect_download_urls(illust: &Illustration) -> Vec<String> {
@@ -334,7 +415,7 @@ fn page_number(path: &Path, id: u64) -> Option<usize> {
 
 /// Enumerate a download in one directory pass without migrating, opening
 /// symlinks, or assuming that page numbers are contiguous.
-pub(crate) fn download_pages(
+pub fn download_pages(
     dir: &Path,
     id: u64,
 ) -> std::io::Result<std::collections::BTreeMap<usize, PathBuf>> {
@@ -687,5 +768,27 @@ mod tests {
         );
         // A page that doesn't exist on disk → None.
         assert!(find_page_file(dir, 7, 5).is_none());
+    }
+    #[test]
+    fn inventory_unions_legacy_pages_and_prefers_modern_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for file in [
+            "42_title/42_p0.jpg",
+            "42_title/42_p1.jpg",
+            "42/0.png",
+            "tw_42/0.jpg",
+            "43other/0.jpg",
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"test").unwrap();
+        }
+        let (works, files) = super::download_inventory(root).unwrap();
+        assert_eq!(works.len(), 2);
+        assert_eq!(files[&42][&0], root.join("42/0.png"));
+        assert_eq!(files[&42][&1], root.join("42_title/42_p1.jpg"));
+        assert_eq!(files[&crate::media::twitter_key(42)].len(), 1);
+        assert!(root.join("42_title/42_p0.jpg").exists());
     }
 }

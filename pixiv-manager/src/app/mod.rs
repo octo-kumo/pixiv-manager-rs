@@ -1,9 +1,5 @@
 pub mod filter;
-pub mod local;
-pub mod message;
 pub mod query;
+pub mod services;
 pub mod sort;
 pub mod state;
-pub mod subscription;
-pub mod update;
-pub mod view;

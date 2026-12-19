@@ -1,7 +1,7 @@
 //! Emoji font discovery.
 //!
-//! iced only renders fonts it has loaded, and the color emoji face is not part
-//! of the default set. Each platform keeps it in a different place; when none
+//! The color emoji face may be absent from a platform’s default font set.
+//! Each platform keeps it in a different place. When none
 //! is found the app simply renders emoji as boxes.
 
 use std::path::PathBuf;

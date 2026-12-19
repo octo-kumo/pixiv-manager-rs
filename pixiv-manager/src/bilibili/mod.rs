@@ -4,7 +4,7 @@
 //! `bili_jct` + `DedeUserID`): the followed-users "dynamic" feed
 //! (t.bilibili.com), individual user feeds, post comments and the like
 //! endpoint (Bilibili has no liked-posts feed, so bookmarks are tracked
-//! locally — see [`crate::app::update::jobs`]).
+//! locally — see [`crate::app::services::jobs`]).
 //!
 //! Only image posts are converted to the app's universal
 //! [`Illustration`](pixivj_rs::model::Illustration) (see [`convert`]).
@@ -133,6 +133,28 @@ impl BilibiliApiClient {
     }
 
     // ── Endpoints ─────────────────────────────────────────────────────
+
+    /// Read the web session's rotation flag. Exported Netscape cookies do
+    /// not carry the separate browser refresh token. Never rotate a user's
+    /// browser session or send the session to a redirected host.
+    pub async fn needs_refresh(&self) -> Result<bool, BilibiliError> {
+        let base = if self.base.as_str() == API_BASE {
+            "https://passport.bilibili.com"
+        } else {
+            self.base.as_str()
+        };
+        let url = format!("{base}/x/passport-login/web/cookie/info");
+        let _gate = self.limiter.wait_if_limited().await;
+        let response = self
+            .request(reqwest::Method::GET, &url, "https://www.bilibili.com/")
+            .send()
+            .await?;
+        self.handle_response(response)
+            .await?
+            .pointer("/data/refresh")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| BilibiliError::Decode("Missing session refresh flag".into()))
+    }
 
     /// Resolve the logged-in account and cache the WBI keys (also validates
     /// the cookies).

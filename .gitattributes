@@ -1,0 +1,3 @@
+*.onnx binary
+Cargo.toml text eol=lf
+Cargo.lock text eol=lf

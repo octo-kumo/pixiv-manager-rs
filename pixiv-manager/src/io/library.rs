@@ -1,9 +1,21 @@
-//! Persistent local bookmark library + download job queue.
-//!
-//! Both are stored as JSON files and written **atomically** (temp file +
-//! rename), so a crash mid-write can never corrupt the committed data. This
-//! makes the bookmark sync and the download-all job safe to interrupt and
-//! resume across app restarts.
+//! Ordered, generation-backed collections with legacy JSON import.
+use super::blocks::{self, Collection};
+use std::sync::{Arc, Mutex};
+
+#[derive(Debug)]
+pub struct Revision(Arc<Mutex<u64>>);
+impl Clone for Revision {
+    fn clone(&self) -> Self {
+        Self(Arc::new(Mutex::new(
+            *self.0.lock().unwrap_or_else(|poison| poison.into_inner()),
+        )))
+    }
+}
+impl Default for Revision {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(u64::MAX)))
+    }
+}
 
 use chrono::{DateTime, Utc};
 use pixivj_rs::model::Illustration;
@@ -15,6 +27,8 @@ use std::path::{Path, PathBuf};
 /// The full locally-mirrored bookmark list.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BookmarkLibrary {
+    #[serde(skip)]
+    revision: Revision,
     pub illusts: Vec<Illustration>,
     /// When the library was last fully re-synced (used for periodic rebuilds).
     #[serde(default)]
@@ -35,28 +49,110 @@ pub struct BookmarkLibrary {
     ids: std::collections::HashSet<u64>,
 }
 
-impl BookmarkLibrary {
-    /// Load from disk (missing or corrupt files → empty library).
-    pub fn load(path: &Path) -> Self {
-        match crate::io::read_file(path) {
-            Some(content) => {
-                let lib: Self = serde_json::from_str(&content).unwrap_or_default();
-                lib.with_ids()
-            }
-            None => Self::default(),
+impl Collection for BookmarkLibrary {
+    type Row = Illustration;
+    fn read_legacy(file: std::fs::File) -> Result<Self, String> {
+        use std::io::{BufReader, Read, Seek};
+        let mut input = BufReader::new(file);
+        let array = input
+            .by_ref()
+            .bytes()
+            .find(|b| !matches!(b, Ok(c) if c.is_ascii_whitespace()))
+            .transpose()
+            .map_err(|e| e.to_string())?
+            == Some(b'[');
+        input.rewind().map_err(|e| e.to_string())?;
+        if array {
+            let illusts: Vec<Illustration> =
+                serde_json::from_reader(input).map_err(|e| e.to_string())?;
+            Ok(Self {
+                ids: illusts.iter().map(|w| w.id).collect(),
+                illusts,
+                ..Self::default()
+            })
+        } else {
+            serde_json::from_reader(input).map_err(|e| e.to_string())
         }
     }
-
-    /// Rebuild the id index from `illusts` (after deserialization).
-    fn with_ids(mut self) -> Self {
-        self.ids = self.illusts.iter().map(|i| i.id).collect();
-        self
+    type Header = (
+        Vec<u64>,
+        Option<DateTime<Utc>>,
+        Option<String>,
+        Option<String>,
+    );
+    fn header(&self) -> Self::Header {
+        (
+            self.illusts.iter().map(|w| w.id).collect(),
+            self.last_full_sync,
+            self.cursor.clone(),
+            self.twitter_cursor.clone(),
+        )
     }
+    fn rows(&self) -> impl Iterator<Item = (u64, &Illustration)> {
+        // Membership order is independent of immutable metadata blocks.
+        let mut works: Vec<_> = self.illusts.iter().collect();
+        works.sort_unstable_by_key(|w| w.id);
+        works.into_iter().map(|i| (i.id, i))
+    }
+    fn revision(&self) -> Option<&Mutex<u64>> {
+        Some(&self.revision.0)
+    }
+    fn restore(
+        (order, last_full_sync, cursor, twitter_cursor): Self::Header,
+        illusts: Vec<Illustration>,
+    ) -> Result<Self, String> {
+        if order.len() != illusts.len() {
+            return Err("Bookmark count mismatch".into());
+        }
+        let mut records: std::collections::HashMap<_, _> =
+            illusts.into_iter().map(|w| (w.id, w)).collect();
+        let illusts: Vec<_> = order
+            .into_iter()
+            .map(|id| {
+                records
+                    .remove(&id)
+                    .ok_or("Missing or duplicate bookmark ID")
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            ids: illusts.iter().map(|i| i.id).collect(),
+            illusts,
+            last_full_sync,
+            cursor,
+            twitter_cursor,
+            ..Self::default()
+        })
+    }
+}
 
-    /// Write atomically: temp file + rename. A crash can only leave a `.tmp`
-    /// file behind, never a corrupt library at the final path.
-    pub fn save_atomic(&self, path: &Path) -> Result<(), crate::io::AtomicWriteError> {
-        crate::io::save_json_atomic(self, path)
+impl BookmarkLibrary {
+    pub(crate) fn unavailable() -> Self {
+        Self {
+            revision: Revision(Arc::new(Mutex::new(u64::MAX - 1))),
+            ..Self::default()
+        }
+    }
+    pub fn try_load(path: &Path) -> Result<Self, String> {
+        let paths = super::paths::AppPaths::discover();
+        let source =
+            if path == paths.bookmarks_file() && !path.try_exists().map_err(|e| e.to_string())? {
+                paths.legacy_bookmarks_file()
+            } else {
+                path.to_owned()
+            };
+        Ok(blocks::load_from(path, &source)?.unwrap_or_else(|| Self {
+            revision: Revision(Arc::new(Mutex::new(0))),
+            ..Self::default()
+        }))
+    }
+    pub fn load(path: &Path) -> Self {
+        Self::try_load(path).unwrap_or_else(|e| {
+            log::error!("Cannot open {}: {e}", path.display());
+            Self::unavailable()
+        })
+    }
+    pub fn save_atomic(&self, path: &Path) -> Result<(), String> {
+        blocks::save(path, self)
     }
 
     /// Merge new illusts, deduplicated by id (newest-first order preserved).
@@ -110,6 +206,8 @@ impl BookmarkLibrary {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DownloadQueue {
     /// Illust ids that have been enqueued but not yet completed.
+    #[serde(skip)]
+    pub revision: Revision,
     pub remaining: Vec<u64>,
     /// Total ids ever enqueued in this job (done = total - remaining.len()).
     /// Persisted so progress survives restarts.
@@ -120,15 +218,64 @@ pub struct DownloadQueue {
     pub failed: Vec<u64>,
 }
 
-impl DownloadQueue {
-    /// Load from disk; missing/corrupt files → empty queue.
-    pub fn load(path: &Path) -> Option<Self> {
-        serde_json::from_str(&crate::io::read_file(path)?).ok()
+impl Collection for DownloadQueue {
+    type Row = u64;
+    type Header = (usize, usize);
+    fn header(&self) -> Self::Header {
+        (self.total, self.remaining.len())
     }
-
-    /// Write atomically.
-    pub fn save_atomic(&self, path: &Path) -> Result<(), crate::io::AtomicWriteError> {
-        crate::io::save_json_atomic(self, path)
+    fn rows(&self) -> impl Iterator<Item = (u64, &u64)> {
+        self.remaining
+            .iter()
+            .chain(&self.failed)
+            .map(|id| (*id, id))
+    }
+    fn revision(&self) -> Option<&Mutex<u64>> {
+        Some(&self.revision.0)
+    }
+    fn restore((total, n): Self::Header, mut remaining: Vec<u64>) -> Result<Self, String> {
+        if n > remaining.len() {
+            return Err("Queue length mismatch".into());
+        }
+        let failed = remaining.split_off(n);
+        Ok(Self {
+            remaining,
+            total,
+            failed,
+            ..Self::default()
+        })
+    }
+}
+/// Queue operations are replayable against a newer revision if a CLI
+/// process or a worker completed a batch during an edit.
+pub fn edit_queue(edit: impl Fn(&mut DownloadQueue)) -> Result<DownloadQueue, String> {
+    let path = download_queue_path();
+    for _ in 0..8 {
+        let mut queue = DownloadQueue::open(&path)?;
+        edit(&mut queue);
+        match queue.save_atomic(&path) {
+            Ok(()) => return Ok(queue),
+            Err(e) if e.starts_with("Collection changed on disk") => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err("Queue busy. Retry the operation".into())
+}
+impl DownloadQueue {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        Ok(blocks::load(path)?.unwrap_or_else(|| Self {
+            revision: Revision(Arc::new(Mutex::new(0))),
+            ..Self::default()
+        }))
+    }
+    pub fn load(path: &Path) -> Option<Self> {
+        blocks::load(path).unwrap_or_else(|e| {
+            log::error!("Cannot open queue: {e}");
+            None
+        })
+    }
+    pub fn save_atomic(&self, path: &Path) -> Result<(), String> {
+        blocks::save(path, self)
     }
 
     /// Add an id to the queue (returns false if it's already queued or is a
@@ -460,6 +607,7 @@ mod tests {
         assert!(loaded.is_failed(2));
         assert!(!loaded.remaining.contains(&2));
         // Old queue files without the `failed` field load as empty.
+        let path = tmp.path().join("legacy.json");
         std::fs::write(&path, r#"{"remaining":[5],"total":1}"#).unwrap();
         let legacy = DownloadQueue::load(&path).unwrap();
         assert!(legacy.failed.is_empty());

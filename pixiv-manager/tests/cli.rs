@@ -252,3 +252,122 @@ fn test_config_file_is_owner_only() {
         .mode();
     assert_eq!(mode & 0o077, 0, "config must not be group/other readable");
 }
+
+#[test]
+fn malformed_config_is_preserved_without_echoing_credentials() {
+    let cli = Isolated::new();
+    let damaged = "refresh_token = 'private-test-data\n";
+    std::fs::write(cli.config_file(), damaged).unwrap();
+    cli.cli()
+        .args(["config", "--set", "grid_size=250"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Malformed config.toml"))
+        .stderr(predicate::str::contains("private-test-data").not());
+    assert_eq!(std::fs::read_to_string(cli.config_file()).unwrap(), damaged);
+}
+
+#[test]
+fn unchanged_preferences_skip_replacement() {
+    let cli = Isolated::new();
+    let save = || {
+        cli.cli()
+            .args(["config", "--set", "grid_size=222"])
+            .assert()
+            .success();
+    };
+    save();
+    let path = cli.config_file();
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+        .unwrap();
+    drop(file);
+    let stamp = path.metadata().unwrap().modified().unwrap();
+    save();
+    assert_eq!(stamp, path.metadata().unwrap().modified().unwrap());
+}
+
+#[test]
+fn standalone_bookmarks_and_downloads_share_the_offline_catalog() {
+    let isolated = Isolated::new();
+    let root = isolated.dir.path();
+    let gallery = root.join("art");
+    let namespaced = pixiv_manager::media::twitter_key(7);
+    for name in ["7", "tw_7", "8"] {
+        let dir = gallery.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("0.jpg"), b"original").unwrap();
+    }
+    let settings = pixiv_manager::app::state::Settings {
+        gallery_path: Some(gallery.clone()),
+        ..Default::default()
+    };
+    std::fs::write(isolated.config_file(), toml::to_string(&settings).unwrap()).unwrap();
+    let original =
+        serde_json::to_vec(&[7, namespaced].map(pixiv_manager::test_util::mock_illust)).unwrap();
+    let path = root.join("bookmarks.json");
+    std::fs::write(&path, &original).unwrap();
+    isolated
+        .cli()
+        .args(["library", "--verify", "--count"])
+        .assert()
+        .success()
+        .stdout("2\n");
+    isolated
+        .cli()
+        .args(["library", "--scope", "combined", "--count"])
+        .assert()
+        .success()
+        .stdout("3\n");
+    isolated
+        .cli()
+        .args([
+            "library",
+            "--scope",
+            "downloads",
+            "--count",
+            "source:twitter",
+        ])
+        .assert()
+        .success()
+        .stdout("1\n");
+    assert_eq!(std::fs::read(path).unwrap(), original);
+    for name in ["7", "tw_7", "8"] {
+        let dir = gallery.join(name);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(std::fs::read(dir.join("0.jpg")).unwrap(), b"original");
+    }
+}
+
+#[test]
+fn verification_preserves_a_damaged_bookmark_store() {
+    let isolated = Isolated::new();
+    let root = isolated.dir.path();
+    let gallery = root.join("empty");
+    std::fs::create_dir(&gallery).unwrap();
+    let settings = pixiv_manager::app::state::Settings {
+        gallery_path: Some(gallery),
+        ..Default::default()
+    };
+    std::fs::write(isolated.config_file(), toml::to_string(&settings).unwrap()).unwrap();
+    let original = serde_json::to_vec(&[pixiv_manager::test_util::mock_illust(1)]).unwrap();
+    let source = root.join("bookmarks.json");
+    std::fs::write(&source, &original).unwrap();
+    isolated
+        .cli()
+        .args(["library", "--verify", "--count"])
+        .assert()
+        .success()
+        .stdout("1\n");
+    let manifest = root.join("library/bookmarks.store/current");
+    std::fs::write(&manifest, b"truncated").unwrap();
+    isolated
+        .cli()
+        .args(["library", "--verify", "--count"])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(predicates::str::contains("current"));
+    assert_eq!(std::fs::read(&manifest).unwrap(), b"truncated");
+    assert_eq!(std::fs::read(source).unwrap(), original);
+}

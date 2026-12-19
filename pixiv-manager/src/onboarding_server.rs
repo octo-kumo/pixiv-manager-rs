@@ -131,9 +131,16 @@ async function submitToken() {
 /// Start the token capture server, returns the URL and a channel receiver for the token.
 ///
 /// The receiver is `mpsc::Receiver<String>` — IMPORTANT: do NOT call `.recv()` directly
-/// inside an `iced::Task::perform` future, as it blocks the async runtime.
+/// inside an async task, as it blocks the async runtime.
 /// Use `tokio::task::spawn_blocking(move || rx.recv().ok())` instead.
 pub fn start_server(login_url: &str) -> (String, mpsc::Receiver<String>) {
+    start_cancellable(login_url, Default::default()).expect("Failed to bind onboarding server")
+}
+
+pub(crate) fn start_cancellable(
+    login_url: &str,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::io::Result<(String, mpsc::Receiver<String>)> {
     // Per-session, unpredictable path segment: only a page served by THIS
     // server run (or someone who knows the secret URL) can submit a token, so
     // an unrelated local webpage can't inject/overwrite the pending one.
@@ -147,8 +154,9 @@ pub fn start_server(login_url: &str) -> (String, mpsc::Receiver<String>) {
         .replace(NONCE_PLACEHOLDER, &nonce);
 
     log::info!("[onboarding] Starting TCP server on 127.0.0.1:0...");
-    let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to bind onboarding server");
-    let addr = listener.local_addr().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    listener.set_nonblocking(true)?;
     let url = format!("http://127.0.0.1:{}", addr.port());
     log::info!("[onboarding] Server listening on {}", url);
 
@@ -161,8 +169,7 @@ pub fn start_server(login_url: &str) -> (String, mpsc::Receiver<String>) {
         // Non-blocking accept loop with a small sleep so the thread doesn't
         // spin. It is a detached thread — it dies with the process, so it
         // never prevents the app from exiting.
-        let _ = listener.set_nonblocking(true);
-        loop {
+        while !cancel.load(std::sync::atomic::Ordering::Relaxed) {
             match listener.accept() {
                 Ok((stream, _)) => {
                     log::info!(
@@ -196,7 +203,7 @@ pub fn start_server(login_url: &str) -> (String, mpsc::Receiver<String>) {
         log::info!("[onboarding] Server thread ended");
     });
 
-    (url, rx)
+    Ok((url, rx))
 }
 
 fn handle_connection(

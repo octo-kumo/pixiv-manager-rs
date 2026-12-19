@@ -8,8 +8,10 @@ mod ranking;
 mod tests;
 
 use super::{runtime::Engine, Edits, Hit, Index, Pack, Page, PageKey, Results, Tag};
+pub(crate) use aliases::tag_prefix;
 pub use aliases::{canonical, display, suggest};
 use filters::{Anchor, Plan};
+pub(crate) use ranking::cosine;
 use std::collections::HashSet;
 
 #[derive(Clone, Copy)]
