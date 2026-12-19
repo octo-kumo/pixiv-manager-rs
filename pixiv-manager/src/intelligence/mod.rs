@@ -126,6 +126,8 @@ pub struct Edits {
 #[derive(Debug, Default)]
 pub struct Index {
     pub pages: Vec<Page>,
+    /// Feed pages arrive in provider order. Local inventories stay sorted by key.
+    pub feed_ranges: std::collections::HashMap<u64, std::ops::Range<usize>>,
     pub collection: indexer::collection::Collection,
     pub vision: Option<Pack>,
     pub ensemble: bool,

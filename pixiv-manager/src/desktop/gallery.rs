@@ -18,10 +18,12 @@ type Key = (PageKey, u32, bool);
 pub(super) struct Gallery {
     ready: lru::LruCache<Key, Option<Tile>>,
     pending: HashSet<Key>,
+    generation: u64,
     pub(super) network: Arc<tokio::sync::Mutex<Session>>,
     last: usize,
     direction: bool,
     pub cols: usize,
+    pub visible: Vec<Range<usize>>,
     pub cursor: Option<usize>,
     pub keyboard_cursor: bool,
     pub selection: HashSet<u64>,
@@ -36,10 +38,12 @@ impl Default for Gallery {
         Self {
             ready: lru::LruCache::unbounded(),
             pending: Default::default(),
+            generation: 0,
             network: Default::default(),
             last: 0,
             direction: true,
             cols: 1,
+            visible: Vec::new(),
             cursor: None,
             keyboard_cursor: false,
             selection: Default::default(),
@@ -65,6 +69,7 @@ impl Gallery {
     }
 
     pub fn retry_missing(&mut self) {
+        self.generation += 1;
         let absent: Vec<_> = self
             .ready
             .iter()
@@ -152,12 +157,11 @@ impl Desktop {
         range: Range<usize>,
         cols: usize,
         cx: &mut Context<Self>,
-    ) -> HashMap<usize, Tile> {
+    ) -> Vec<Option<Tile>> {
         // Trigger from the visible range, including keyboard navigation and
         // pages too short to scroll. Pending requests and cursors are guarded
         // in browse. Never start another request on the old rows during a swap.
         self.check_pagination(self.hits.len().div_ceil(cols).saturating_sub(range.end), cx);
-        let mut visible = HashMap::new();
         let settings = self.preferences.clone();
         let state = &mut self.gallery;
         let high = settings.high_res_thumbnails;
@@ -178,6 +182,12 @@ impl Desktop {
         state.last = range.start;
         let start = range.start * cols;
         let end = (range.end * cols).min(self.hits.len());
+        // Keep disjoint layout requests separate. A keyboard jump can
+        // measure a row far away from the new viewport.
+        if start < end {
+            state.visible.push(start..end);
+        }
+        let mut visible = vec![None; end.saturating_sub(start)];
         let ahead = if distance > 3 { 1 } else { 3 };
         let before = start.saturating_sub(cols * if state.direction { 1 } else { ahead });
         let after = (end + cols * if state.direction { ahead } else { 1 }).min(self.hits.len());
@@ -193,7 +203,7 @@ impl Desktop {
             if let Some(tile) = state.ready.get(&key) {
                 if let Some(tile) = tile {
                     if i >= start && i < end {
-                        visible.insert(i, tile.clone());
+                        visible[i - start] = Some(tile.clone());
                         state.hits += 1;
                     }
                 }
@@ -214,11 +224,12 @@ impl Desktop {
         if missing.is_empty() {
             return visible;
         }
-        let data = self.library.clone();
+        // Decoding must not hold the active feed open across a page append.
+        let generation = state.generation;
+        let packed = self.library.packed.clone();
         let network = state.network.clone();
-        let local = self.browser.local.clone();
+        let local = self.local_inventory().clone();
         cx.spawn(async move |this, cx| {
-            let library = data.clone();
             let loaded = cx
                 .background_executor()
                 .spawn(async move {
@@ -236,8 +247,6 @@ impl Desktop {
                         // initializes its shared cache, not for every batch.
                         let retained = || {
                             local
-                                .as_ref()
-                                .unwrap_or(&library)
                                 .catalog
                                 .documents
                                 .iter()
@@ -259,9 +268,7 @@ impl Desktop {
                         .map(|(key, path)| {
                             (
                                 key,
-                                path.and_then(|path| {
-                                    decode(path, key.1, key.2, library.packed.as_deref())
-                                }),
+                                path.and_then(|path| decode(path, key.1, key.2, packed.as_deref())),
                             )
                         })
                         .collect::<Vec<_>>()
@@ -271,7 +278,7 @@ impl Desktop {
                 let state = &mut this.gallery;
                 for (key, tile) in loaded {
                     state.pending.remove(&key);
-                    if Arc::ptr_eq(&this.library, &data) {
+                    if state.generation == generation {
                         let tile = tile.map(|(tile, size)| {
                             state.bytes += size;
                             tile
@@ -341,21 +348,18 @@ impl Desktop {
         cx.notify();
     }
     pub(super) fn queue_selected(&mut self, cx: &mut Context<Self>) {
-        let ids: Vec<_> = self
-            .hits
-            .iter()
-            .filter(|h| self.gallery.selection.contains(&h.key.id))
-            .map(|h| h.key.id)
-            .collect();
+        let hits = self.hits.clone();
+        let selected = self.gallery.selection.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    io::library::edit_queue(|q| {
-                        for &id in &ids {
-                            q.enqueue(id);
-                        }
-                    })
+                    let ids: Vec<_> = hits
+                        .iter()
+                        .map(|h| h.key.id)
+                        .filter(|id| selected.contains(id))
+                        .collect();
+                    io::library::edit_queue(|q| options::queue_works(q, ids.iter().copied()))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -815,7 +819,7 @@ impl Desktop {
                 format!(
                     "{} active · {} queued",
                     self.browser.active.len(),
-                    self.browser.queued_ids().len()
+                    self.browser.queued_count()
                 ),
             ),
             (

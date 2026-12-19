@@ -303,8 +303,8 @@ fn shift_click_queues_once_even_with_a_cursor(cx: &mut TestAppContext) {
             // Hold the worker busy to exercise dispatch without writing to a provider.
             d.browser.mutations.extend(90..102);
             d.gallery.cursor = Some(0);
-            d.browser.marks.insert(4, false);
-            d.browser.marks.insert(3, false);
+            std::sync::Arc::make_mut(&mut d.browser.marks).insert(4, false);
+            std::sync::Arc::make_mut(&mut d.browser.marks).insert(3, false);
             for i in [1, 1, 2, 3] {
                 d.select_tile(
                     i,
@@ -317,7 +317,8 @@ fn shift_click_queues_once_even_with_a_cursor(cx: &mut TestAppContext) {
                 );
             }
             assert!(d.gallery.selection.is_empty());
-            assert_eq!(d.browser.queued_ids(), [3, 4].into_iter().collect());
+            assert_eq!(d.browser.queued_count(), 2);
+            assert!(d.browser.busy(3) && d.browser.busy(4));
         })
     });
 }
@@ -599,7 +600,13 @@ fn cached_twitter_pages_can_merge_rotate_reset_and_reopen(cx: &mut TestAppContex
         assert_eq!(d.browser.originals.len(), 2);
         d.browser.image.clone().unwrap()
     });
-    cx.simulate_keystrokes("right left");
+    cx.update(|_, cx| assert!(first.is_asset_cached(cx)));
+    cx.simulate_keystrokes("right");
+    cx.update(|_, cx| {
+        assert!(!first.is_asset_cached(cx));
+        assert_eq!(view.read(cx).browser.originals.len(), 2);
+    });
+    cx.simulate_keystrokes("left");
     cx.update(|_, cx| {
         let d = view.read(cx);
         assert!(d.browser.loading.is_none());
@@ -631,28 +638,33 @@ fn cached_twitter_pages_can_merge_rotate_reset_and_reopen(cx: &mut TestAppContex
     cx.update(|_, cx| {
         view.update(cx, |d, cx| {
             std::sync::Arc::make_mut(&mut d.preferences).auto_preload = 0;
-            let (second, image) = d.browser.originals.pop_back().unwrap();
+            let (second, _) = d.browser.originals.pop_back().unwrap();
             assert_eq!(second.page, 1);
-            image.release_asset(cx);
             d.apply_transform(Some(Edit::Merge(MergeAxis::Vertical)), cx);
         })
     });
     cx.run_until_parked();
     cx.update(|_, cx| {
-        view.update(cx, |d, cx| {
-            let size = d.transform.rendered.as_ref().unwrap().size(0);
-            assert_eq!((size.width.0, size.height.0), (45, 140));
-            d.apply_transform(Some(Edit::Reset), cx);
-        })
+        let size = view.read(cx).transform.rendered.as_ref().unwrap().size(0);
+        assert_eq!((size.width.0, size.height.0), (45, 140));
     });
-    cx.run_until_parked();
-    cx.simulate_keystrokes("escape enter");
+    cx.simulate_keystrokes("escape");
+    cx.update(|_, cx| {
+        let d = view.read(cx);
+        assert!(d.transform.rendered.is_none());
+        assert!(d.browser.image.is_none());
+        assert!(!first.is_asset_cached(cx));
+    });
+    cx.simulate_keystrokes("enter");
     cx.update(|_, cx| {
         assert!(std::sync::Arc::ptr_eq(
             &first,
             view.read(cx).browser.image.as_ref().unwrap()
         ))
     });
+    cx.run_until_parked();
+    cx.update(|_, cx| view.update(cx, |d, cx| d.apply_transform(Some(Edit::Reset), cx)));
+    cx.run_until_parked();
 }
 
 #[gpui_kit::test]
@@ -814,5 +826,122 @@ fn image_tag_can_change_library_scope_or_prefill_pixiv(cx: &mut TestAppContext) 
             assert!(d.pixiv.request.is_none() && d.browser.feed.is_none());
             assert_eq!(d.input.read(cx).value(), "#blue_hair");
         });
+    });
+}
+
+#[gpui_kit::test]
+#[ignore = "synthetic gallery redraw and queue timings"]
+fn desktop_workload(cx: &mut TestAppContext) {
+    use std::time::Instant;
+    let (view, cx) = window(cx);
+    let _files = seed(&view, cx, 100);
+    for n in [0, 1_000, 10_000, 100_000] {
+        cx.update(|_, cx| {
+            view.update(cx, |d, cx| {
+                d.gallery.selection.extend(1..=n);
+                std::sync::Arc::make_mut(&mut d.browser.marks).extend((1..=n).map(|id| (id, true)));
+                d.browser
+                    .downloads
+                    .extend((1..=n).map(|id| (id, Default::default())));
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        let hits = cx.update(|_, cx| view.read(cx).gallery.hits);
+        let mut samples = vec![];
+        for _ in 0..31 {
+            let start = Instant::now();
+            cx.update(|w, _| w.refresh());
+            cx.run_until_parked();
+            samples.push(start.elapsed());
+        }
+        samples.sort_unstable();
+        let rendered = cx.update(|_, cx| view.read(cx).gallery.hits) - hits;
+        println!(
+            "{n} entries per set, median redraw {:?}, {rendered} tile hits",
+            samples[15]
+        );
+        assert!(rendered >= 31);
+    }
+    for n in [1000, 10_000, 50_000] {
+        let mut q = pixiv_manager::io::library::DownloadQueue::default();
+        let start = Instant::now();
+        super::options::queue_works(&mut q, 1..=n);
+        println!("queue {n} {:?}", start.elapsed());
+        assert_eq!(q.remaining.len(), n as usize);
+    }
+}
+
+#[test]
+fn queue_batch_preserves_order_and_skips_existing_and_failed_ids() {
+    let mut queue = pixiv_manager::io::library::DownloadQueue::default();
+    queue.enqueue(2);
+    queue.enqueue(4);
+    queue.mark_failed(4);
+    for _ in 0..2 {
+        super::options::queue_works(&mut queue, [3, 2, 3, 4, 1].into_iter());
+    }
+    assert_eq!(queue.remaining, [2, 3, 1]);
+    assert_eq!(queue.failed, [4]);
+    assert_eq!(queue.total, 4);
+}
+
+#[gpui_kit::test]
+fn queued_save_releases_replaced_library(cx: &mut TestAppContext) {
+    let (view, cx) = window(cx);
+    let _files = seed(&view, cx, 5);
+    let previous = cx.update(|_, cx| {
+        view.update(cx, |d, cx| {
+            let previous = std::sync::Arc::downgrade(&d.library);
+            d.browser.active.extend(90..102);
+            d.action(0, 0, super::feeds::Action::Download, cx);
+            assert!(d.browser.busy(5));
+            d.replace_library(Default::default());
+            cx.notify();
+            previous
+        })
+    });
+    cx.run_until_parked();
+    assert!(previous.upgrade().is_none());
+}
+
+#[gpui_kit::test]
+fn stalled_transfer_and_viewer_close(cx: &mut TestAppContext) {
+    use std::sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    };
+    let (view, cx) = window(cx);
+    let _files = seed(&view, cx, 3);
+    cx.simulate_keystrokes("home enter");
+    cx.run_until_parked();
+    let fraction = Arc::new(AtomicU32::new(0));
+    cx.update(|_, cx| {
+        view.update(cx, |d, cx| {
+            assert!(!d.pages.read(cx).is_empty());
+            d.browser.loading = Some(fraction.clone());
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |d, _| {
+            assert!(!d.sample_transfers());
+            assert_eq!(d.browser.displayed_progress.get(&3), Some(&0.));
+        })
+    });
+    fraction.store(0.5f32.to_bits(), Ordering::Relaxed);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(110));
+    cx.run_until_parked();
+    cx.update(|_, cx| assert_eq!(view.read(cx).browser.displayed_progress.get(&3), Some(&0.5)));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let d = view.read(cx);
+        assert!(d.pages.read(cx).is_empty());
+        assert!(d.preloaded.is_empty());
+        assert!(d.browser.displayed_progress.is_empty());
+        assert_eq!(Arc::strong_count(&fraction), 1);
     });
 }

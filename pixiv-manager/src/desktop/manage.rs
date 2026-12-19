@@ -59,6 +59,9 @@ impl Desktop {
             let freed = cx
                 .background_executor()
                 .spawn(async move {
+                    // Reclaim already-free pages before deciding whether we
+                    // also need to evict live models and gallery textures.
+                    pixiv_manager::platform::memory::release_unused_memory();
                     let memory = pixiv_manager::platform::memory_stats();
                     if !memory.available_mb.is_some_and(|free| {
                         free < (memory.system_total_mb.unwrap_or_default() * 0.08).max(1024.)
@@ -161,7 +164,7 @@ impl Desktop {
                         Action::Warm(pack) => {
                             indexer.warm(&paths, settings.local_ai.backend, pack)?
                         }
-                        Action::Unload => (),
+                        Action::Unload => pixiv_manager::platform::memory::release_unused_memory(),
                         Action::Inspect | Action::Reload => (),
                         Action::Optimize | Action::Recover => {
                             let saved =
@@ -413,6 +416,7 @@ impl Desktop {
                             if matches!(action,Action::Recover){
                                 this.grid=data.settings.grid_size;
                                 this.preferences=Arc::new(data.settings.clone());
+                                this.browser.set_viewer_image(None, cx);
                                 this.browser=Default::default();
                             }
                             this.discard_feeds();
@@ -426,11 +430,12 @@ impl Desktop {
         })
         .detach();
         let job = self.manager.cancel.clone().unwrap();
+        let transfers = self.browser.transfers.clone();
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(200))
                 .await;
-            let queue = if matches!(action, Action::Resume) {
+            let queue = if matches!(action, Action::Resume) && transfers.take_queue_change() {
                 cx.background_executor()
                     .spawn(async {
                         io::library::DownloadQueue::open(
@@ -455,7 +460,9 @@ impl Desktop {
                     if let Some(q) = queue {
                         this.options.queue = q;
                     }
-                    cx.notify();
+                    if this.manager.open {
+                        cx.notify();
+                    }
                     true
                 })
                 .unwrap_or(false)

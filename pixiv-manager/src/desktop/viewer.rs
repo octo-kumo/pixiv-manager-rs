@@ -362,10 +362,7 @@ impl Desktop {
                 );
             }
         }
-        if let Some(progress) = &self.browser.loading {
-            let fraction = f32::from_bits(progress.load(Ordering::Relaxed));
-            canvas = canvas.child(gallery::progress_bar(fraction, cx));
-        } else if let Some(&fraction) = self.browser.transfers.snapshot().get(&key.id) {
+        if let Some(&fraction) = self.browser.displayed_progress.get(&key.id) {
             canvas = canvas.child(gallery::progress_bar(fraction, cx));
         }
         div()
@@ -493,8 +490,7 @@ impl Desktop {
                     d.child(caption(date.format("%Y-%m-%d %H:%M UTC").to_string(), cx))
                 }),
         );
-        let downloading =
-            self.browser.active.contains(&id) || self.browser.queued_ids().contains(&id);
+        let downloading = self.browser.busy(id);
         let mut actions = row()
             .flex_wrap()
             .gap_1()
@@ -930,8 +926,24 @@ impl Desktop {
                         let view = view.clone();
                         menu = menu.item(PopupMenuItem::new(name).on_click(move |_, _, cx| {
                             let _ = view.update(cx, |d, cx| {
-                                let text = d.correction.read(cx).value().to_string();
-                                d.action(i, page, feeds::Action::Correct(op, text), cx)
+                                let text = d.correction.read(cx).value();
+                                let index = &d.library.index;
+                                match index.correction(key, op, &text) {
+                                    Ok(edits) => {
+                                        let before =
+                                            index.edits.get(&key).cloned().unwrap_or_default();
+                                        d.action(
+                                            i,
+                                            page,
+                                            feeds::Action::Correct(Box::new((before, edits))),
+                                            cx,
+                                        )
+                                    }
+                                    Err(e) => {
+                                        d.browser.message = e;
+                                        cx.notify();
+                                    }
+                                }
                             });
                         }));
                     }

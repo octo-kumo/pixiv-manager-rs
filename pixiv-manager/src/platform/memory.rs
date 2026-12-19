@@ -14,6 +14,17 @@ pub struct MemoryStats {
 
 const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
 
+/// Return unused heap pages to the OS. On glibc, repeated index builds on
+/// different workers can leave a library's worth of free pages in each arena.
+/// Run on a background worker since trimming walks all arenas.
+pub fn release_unused_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim is thread-safe and takes only a padding size.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 /// Cached so the per-frame overlay refresh only re-reads the counters instead
 /// of enumerating every process on the machine.
 struct Probe {

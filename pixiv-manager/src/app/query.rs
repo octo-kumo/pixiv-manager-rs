@@ -163,12 +163,14 @@ fn normalize(s: &str) -> String {
 
 /// `*` wildcard match over normalized strings.
 pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+    // The only wildcard is ASCII '*'. A literal UTF-8 sequence cannot
+    // start inside another code point, so byte comparisons are sufficient.
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star, mut mark) = (None::<usize>, 0usize);
     while ti < t.len() {
-        if pi < p.len() && p[pi] == '*' {
+        if pi < p.len() && p[pi] == b'*' {
             star = Some(pi);
             mark = ti;
             pi += 1;
@@ -183,7 +185,7 @@ pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '*' {
+    while pi < p.len() && p[pi] == b'*' {
         pi += 1;
     }
     pi == p.len()
@@ -854,6 +856,9 @@ mod tests {
         assert!(glob_match("*u*k*", "blue sky"));
         assert!(!glob_match("blue", "blue sky"));
         assert!(glob_match("*", ""));
+        assert!(glob_match("*猫*空", "黒猫と青い空"));
+        assert!(glob_match("猫**🌙", "猫🌙"));
+        assert!(!glob_match("猫*空", "猫と月"));
     }
 
     #[test]

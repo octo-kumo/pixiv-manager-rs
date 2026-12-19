@@ -1,14 +1,16 @@
 use super::*;
-use pixiv_manager::{
-    app::services::online::{Feed, Session},
-    search::Catalog,
+use pixiv_manager::app::{
+    services::online::{Feed, Session},
+    state::{BookmarkedDisplay, Settings},
 };
-use std::sync::OnceLock;
+use pixivj_rs::model::Illustration;
+use std::{collections::HashMap, sync::OnceLock};
 
 #[derive(Default)]
 struct PageProgress {
     cursors: HashSet<String>,
-    works: HashSet<u64>,
+    works: Arc<HashSet<u64>>,
+    revision: u64,
     filtered: usize,
 }
 
@@ -17,11 +19,113 @@ impl PageProgress {
         // Measure provider progress before hiding bookmarks or applying a
         // local query. A changing cursor alone does not guarantee new work.
         let before = self.works.len();
-        self.works.extend(ids);
+        Arc::make_mut(&mut self.works).extend(ids);
         next.filter(|s| {
             self.works.len() > before && !s.trim().is_empty() && self.cursors.insert(s.clone())
         })
     }
+}
+
+struct PageBuilder {
+    prior: Option<Arc<Library>>,
+    seen: Arc<HashSet<u64>>,
+    marks: Arc<HashMap<u64, bool>>,
+    plan: Option<Arc<SearchPlan>>,
+    revision: u64,
+    append: bool,
+}
+
+impl PageBuilder {
+    fn new(desktop: &Desktop, more: bool) -> Self {
+        let browser = &desktop.browser;
+        // Reconcile earlier rows once after a library or policy change.
+        // During continuous loading only the membership set is shared.
+        let rebuild = more && browser.progress.revision != browser.revision;
+        Self {
+            prior: rebuild.then(|| desktop.library.clone()),
+            seen: browser.progress.works.clone(),
+            marks: browser.marks.clone(),
+            plan: if more && !rebuild {
+                browser.page_plan.clone()
+            } else {
+                None
+            },
+            revision: browser.revision,
+            append: more && !rebuild,
+        }
+    }
+
+    fn prepare(
+        self,
+        request: &Feed,
+        local: &Library,
+        preferences: Settings,
+        warning: Option<String>,
+        mut works: Vec<Illustration>,
+        next: Option<String>,
+    ) -> FeedPage {
+        let ids = works.iter().map(|w| w.id).collect();
+        let bookmarks = local.catalog.bookmark_ids();
+        if let Some(prior) = &self.prior {
+            let mut all: Vec<_> = prior
+                .catalog
+                .documents
+                .iter()
+                .map(|d| d.work.clone())
+                .collect();
+            all.append(&mut works);
+            works = all;
+        } else {
+            works.retain(|work| !self.seen.contains(&work.id));
+        }
+        let marked: HashSet<_> = works
+            .iter()
+            .filter(|w| {
+                self.marks.get(&w.id).copied().unwrap_or_else(|| {
+                    w.bookmarked()
+                        || bookmarks.contains(&w.id)
+                        || matches!(request, Feed::Likes | Feed::PixivBookmarks)
+                })
+            })
+            .map(|w| w.id)
+            .collect();
+        if warning.is_none()
+            && preferences.bookmarked_display == BookmarkedDisplay::Hide
+            && !matches!(
+                request,
+                Feed::Artwork(_) | Feed::Likes | Feed::PixivBookmarks
+            )
+        {
+            works.retain(|w| !marked.contains(&w.id));
+        }
+        let mut data = local.feed_page(works, &marked, matches!(request, Feed::BilibiliUsers));
+        data.settings = preferences;
+        data.warning = warning;
+        if let Some(prior) = self.prior {
+            for (&id, path) in &prior.previews {
+                data.previews.entry(id).or_insert_with(|| path.clone());
+            }
+        }
+        let matches = self.plan.map(|plan| {
+            let hits = plan.execute(&data.catalog, &data.index, &Default::default(), || false);
+            (plan, hits)
+        });
+        FeedPage {
+            data,
+            ids,
+            next,
+            revision: self.revision,
+            matches,
+        }
+    }
+}
+
+struct FeedPage {
+    data: Library,
+    ids: Vec<u64>,
+    next: Option<String>,
+    revision: u64,
+    matches: Option<(Arc<SearchPlan>, Vec<SearchHit>)>,
 }
 
 struct SavedFeed {
@@ -40,16 +144,24 @@ pub(super) struct Browser {
     pub feed: Option<Feed>,
     saved: std::collections::VecDeque<SavedFeed>,
     local_scroll: Option<(UniformListScrollHandle, Scope)>,
-    pub marks: std::collections::HashMap<u64, bool>,
+    pub marks: Arc<HashMap<u64, bool>>,
+    pub page_plan: Option<Arc<SearchPlan>>,
+    pub publishing: bool,
+    staged: Option<FeedPage>,
+    revision: u64,
     pub follows: std::collections::HashMap<u64, bool>,
     pub downloads: core::DownloadFiles,
     pub transfers: pixiv_manager::app::services::online::Transfers,
     pub active: HashSet<u64>,
+    pub displayed_progress: std::collections::HashMap<u64, f32>,
+    progress_task: Option<Task<()>>,
     pub mutations: HashSet<u64>,
     dirty: bool,
     index_pending: bool,
     refreshing: bool,
-    queue: std::collections::VecDeque<SaveRequest>,
+    pending_downloads: std::collections::VecDeque<SaveRequest>,
+    pending_mutations: std::collections::VecDeque<SaveRequest>,
+    queued: std::collections::HashMap<u64, usize>,
     pub next: Option<String>,
     pub local: Option<Arc<Library>>,
     pub client: Arc<tokio::sync::Mutex<Session>>,
@@ -83,8 +195,39 @@ pub(super) fn runtime() -> &'static tokio::runtime::Runtime {
 }
 
 impl Browser {
+    fn advance_page(&mut self, page: &mut FeedPage, more: bool) -> bool {
+        let progress = &mut self.progress;
+        let previous = progress.works.len();
+        self.next = progress.advance(std::mem::take(&mut page.ids), page.next.take());
+        if self.next.is_none() {
+            self.load_all = false;
+        }
+        if more && progress.works.len() == previous {
+            return false;
+        }
+        progress.revision = page.revision;
+        true
+    }
+
+    pub fn reset_page(&mut self) {
+        self.staged = None;
+        self.page_plan = None;
+        self.publishing = false;
+    }
+
     pub fn untouched(&self) -> bool {
         self.sequence == 0
+    }
+
+    // Only the displayed original needs GPUI's decoded pixels. The recent
+    // pages queue holds compressed bytes for navigation and transforms.
+    pub(super) fn set_viewer_image(&mut self, image: Option<Arc<Image>>, cx: &mut App) {
+        if let Some(new) = &image {
+            new.claim_asset(cx);
+        }
+        if let Some(old) = std::mem::replace(&mut self.image, image) {
+            old.release_asset(cx);
+        }
     }
 }
 
@@ -181,6 +324,7 @@ impl Desktop {
         self.browser.saved.truncate(6);
     }
     pub(super) fn discard_feeds(&mut self) {
+        self.browser.revision += 1;
         self.browser.saved.clear();
     }
     pub(super) fn offline(&mut self) {
@@ -235,7 +379,11 @@ impl Desktop {
             }
             self.browser.auto = true;
             self.browser.progress = PageProgress::default();
-        } else if self.browser.pending || self.browser.next.is_none() || self.incoming.is_some() {
+        } else if self.browser.pending
+            || self.browser.publishing
+            || self.browser.next.is_none()
+            || self.incoming.is_some()
+        {
             return;
         }
         let local = self
@@ -247,8 +395,8 @@ impl Desktop {
             .clone();
         let previous_local = local.clone();
         let preferences = (*self.preferences).clone();
-        let marks = self.browser.marks.clone();
-        let prior = more.then(|| self.library.clone());
+        let builder = PageBuilder::new(self, more);
+        let append = builder.append;
         let cursor = if more {
             self.browser.next.clone()
         } else {
@@ -285,7 +433,7 @@ impl Desktop {
                         client.page(&preferences, &request, cursor.as_deref()).await
                     });
                     let mut warning = None;
-                    let (mut works, next) = match page {
+                    let (works, next) = match page {
                         Ok(page) => page,
                         Err(error) => {
                             let Feed::Artist(id) = request else {
@@ -308,7 +456,6 @@ impl Desktop {
                             (saved, None)
                         }
                     };
-                    let ids = works.iter().map(|w| w.id).collect();
                     let local = if warning.is_none()
                         && matches!(
                             request,
@@ -334,89 +481,19 @@ impl Desktop {
                     } else {
                         local
                     };
-                    let mut data = Library {
-                        warning,
-                        packed: local.packed.clone(),
-                        settings: preferences.clone(),
-                        ..Default::default()
-                    };
-                    let bookmarks = local.catalog.bookmark_ids();
-                    if let Some(prior) = prior {
-                        let mut all: Vec<_> = prior
-                            .catalog
-                            .documents
-                            .iter()
-                            .map(|d| d.work.clone())
-                            .collect();
-                        all.append(&mut works);
-                        works = all;
-                        data.previews.extend(prior.previews.clone());
-                    }
-                    if matches!(request, Feed::BilibiliUsers) {
-                        works.sort_by_key(|w| std::cmp::Reverse(w.create_date));
-                    }
-                    let marked: HashSet<_> = works
-                        .iter()
-                        .filter(|w| {
-                            marks.get(&w.id).copied().unwrap_or_else(|| {
-                                w.bookmarked()
-                                    || bookmarks.contains(&w.id)
-                                    || matches!(request, Feed::Likes | Feed::PixivBookmarks)
-                            })
-                        })
-                        .map(|w| w.id)
-                        .collect();
-                    if data.warning.is_none()
-                        && preferences.bookmarked_display
-                            == pixiv_manager::app::state::BookmarkedDisplay::Hide
-                        && !matches!(
-                            request,
-                            Feed::Artwork(_) | Feed::Likes | Feed::PixivBookmarks
-                        )
-                    {
-                        works.retain(|w| !marked.contains(&w.id));
-                    }
-                    // Carry local evidence into the combined page before running
-                    // the same SearchPlan as a manual filter or sort change.
-                    data.index.vision = local.index.vision;
-                    data.index.ensemble = local.index.ensemble;
-                    for work in &works {
-                        for page in local.index.post(work.id) {
-                            data.index.pages.push(page.clone());
-                            if let Some(edits) = local.index.edits.get(&page.key) {
-                                data.index.edits.insert(page.key, edits.clone());
-                            }
-                        }
-                    }
-                    data.index.pages.sort_unstable_by_key(|p| p.key);
-                    data.index.pages.dedup_by_key(|p| p.key);
-                    data.catalog = Catalog::new(vec![], works, &data.index);
-                    data.catalog.downloaded.clear();
-                    for doc in &mut data.catalog.documents {
-                        let id = doc.work.id;
-                        if let Some(preview) = local.previews.get(&id) {
-                            data.previews.insert(id, preview.clone());
-                        }
-                        if let Some(colors) = local.catalog.palettes.get(&id) {
-                            data.catalog.palettes.insert(id, colors.clone());
-                        }
-                        doc.bookmarked = marked.contains(&id);
-                        doc.work.is_bookmarked = Some(doc.bookmarked);
-                        if let Some(pages) = local.files.get(&id) {
-                            data.files.insert(id, pages.clone());
-                            data.catalog.downloaded.insert(id);
-                        }
-                    }
-                    Ok::<_, String>((local, data, next, ids))
+                    let page = builder.prepare(&request, &local, preferences, warning, works, next);
+                    Ok::<_, String>((local, page))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if sequence != this.browser.sequence {
+                    // A restored feed may have been waiting on this snapshot.
+                    this.try_append_page(cx);
                     return;
                 }
                 this.browser.pending = false;
                 match result {
-                    Ok((local, data, next, ids)) => {
+                    Ok((local, mut page)) => {
                         if this
                             .browser
                             .local
@@ -426,19 +503,20 @@ impl Desktop {
                             this.browser.local = Some(local);
                         }
                         this.browser.feed = Some(feed);
-                        let previous = this.browser.progress.works.len();
-                        this.browser.next = this.browser.progress.advance(ids, next);
-                        if this.browser.next.is_none() {
-                            this.browser.load_all = false;
+                        if append {
+                            this.browser.pending = true;
+                            this.browser.staged = Some(page);
+                            this.try_append_page(cx);
+                            return;
                         }
-                        if more && this.browser.progress.works.len() == previous {
+                        if !this.browser.advance_page(&mut page, more) {
                             cx.notify();
                             return;
                         }
                         if more {
-                            this.incoming = Some(Arc::new(data));
+                            this.incoming = Some(Arc::new(page.data));
                         } else {
-                            this.replace_library(Arc::new(data));
+                            this.replace_library(Arc::new(page.data));
                             if let Some(Feed::Artist(id)) = this.browser.feed {
                                 this.load_artist(id, cx);
                             }
@@ -460,8 +538,107 @@ impl Desktop {
         .detach();
     }
 
+    // An overlapping search can still hold the active feed. Its completion
+    // retries the staged page even when a newer query cancelled the search.
+    pub(super) fn try_append_page(&mut self, cx: &mut Context<Self>) {
+        let Some(data) = Arc::get_mut(&mut self.library) else {
+            return;
+        };
+        let Some(mut page) = self.browser.staged.take() else {
+            return;
+        };
+        self.browser.pending = false;
+        if !self.browser.advance_page(&mut page, true) {
+            cx.notify();
+            return;
+        }
+        let offset = data.catalog.documents.len();
+        data.append_feed(page.data);
+        if let Some((_, mut hits)) = page.matches.filter(|(plan, _)| {
+            self.browser
+                .page_plan
+                .as_ref()
+                .is_some_and(|p| Arc::ptr_eq(p, plan))
+        }) {
+            for hit in &mut hits {
+                hit.row += offset;
+            }
+            let added = !hits.is_empty();
+            Arc::make_mut(&mut self.hits).extend(hits);
+            self.page_published(added);
+            if self.hits.is_empty() || self.browser.load_all {
+                self.check_pagination(0, cx);
+            }
+            cx.notify();
+        } else {
+            // Old hits still address the same rows until the global sort or
+            // a newer query publishes a replacement result set.
+            self.browser.publishing = true;
+            self.refresh(cx);
+        }
+    }
+
+    // One timer per window, independent of the animation frame rate. Stalled
+    // transfers and downloads behind a different viewer don't need redraws.
+    pub(super) fn watch_transfers(&mut self, cx: &mut Context<Self>) {
+        let browser = &mut self.browser;
+        if self.manager.open
+            || (browser.active.is_empty()
+                && browser.loading.is_none()
+                && self.manager.running != Some(manage::Action::Resume))
+        {
+            browser.progress_task = None;
+            browser.displayed_progress.clear();
+            return;
+        }
+        self.sample_transfers();
+        if self.browser.progress_task.is_some() {
+            return;
+        }
+        self.browser.progress_task = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(100))
+                .await;
+            if this
+                .update(cx, |d, cx| {
+                    if d.sample_transfers() {
+                        cx.notify();
+                    }
+                })
+                .is_err()
+            {
+                break;
+            }
+        }));
+    }
+
+    pub(super) fn sample_transfers(&mut self) -> bool {
+        let browser = &mut self.browser;
+        let mut progress = browser.transfers.snapshot();
+        if let Some((i, _)) = self.viewer {
+            let id = self.hits[i].key.id;
+            progress.retain(|&key, _| key == id);
+            if let Some(loading) = &browser.loading {
+                progress.insert(id, f32::from_bits(loading.load(Ordering::Relaxed)));
+            }
+        }
+        if progress == browser.displayed_progress {
+            return false;
+        }
+        let visible_change = self.viewer.is_some()
+            || self.gallery.visible.iter().any(|range| {
+                self.hits
+                    .get(range.clone())
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|h| progress.get(&h.key.id) != browser.displayed_progress.get(&h.key.id))
+            });
+        browser.displayed_progress = progress;
+        visible_change
+    }
+
     pub(super) fn remote_image(&mut self, i: usize, page: usize, cx: &mut Context<Self>) {
-        self.browser.image = None;
+        self.browser.set_viewer_image(None, cx);
         self.browser.loading = None;
         self.browser.message.clear();
         let id = self.hits[i].key.id;
@@ -476,7 +653,7 @@ impl Desktop {
         if !self.files(id).is_some_and(|p| p.contains_key(&page)) {
             if let Some(pos) = self.browser.originals.iter().position(|(k, _)| *k == key) {
                 let entry = self.browser.originals.remove(pos).unwrap();
-                self.browser.image = Some(entry.1.clone());
+                self.browser.set_viewer_image(Some(entry.1.clone()), cx);
                 self.browser.originals.push_front(entry);
             } else {
                 // Switching back during a transfer reattaches its progress.
@@ -552,8 +729,6 @@ impl Desktop {
                     .is_some_and(|(i, p)| p == key.page && this.hits[i].key.id == key.id);
                 if let Ok(image) = &result {
                     // Retain completed pages even if the user already moved on.
-                    // Bound both raw bytes and the number of decoded assets.
-                    image.claim_asset(cx);
                     let recent = &mut this.browser.originals;
                     recent.push_front((key, image.clone()));
                     let mut bytes = recent.iter().map(|(_, im)| im.bytes.len()).sum::<usize>();
@@ -563,14 +738,13 @@ impl Desktop {
                     {
                         let (_, old) = recent.pop_back().unwrap();
                         bytes -= old.bytes.len();
-                        old.release_asset(cx);
                     }
                 }
                 if current {
                     this.browser.loading = None;
                     match result {
                         Ok(image) => {
-                            this.browser.image = Some(image);
+                            this.browser.set_viewer_image(Some(image), cx);
                             this.browser.message.clear();
                             this.apply_transform(None, cx);
                         }
@@ -645,24 +819,63 @@ pub(super) enum Action {
     Download,
     Bookmark(bool),
     Follow(u64, bool),
-    Correct(intelligence::library::Correction, String),
+    Correct(Box<(intelligence::Edits, intelligence::Edits)>),
 }
 
 struct SaveRequest {
-    data: Arc<Library>,
-    row: usize,
+    // A slow request can outlive several feed appends and catalog reloads.
+    // Keep just this work and the edits needed for its conflict check.
+    work: Arc<pixivj_rs::model::Illustration>,
     page: usize,
     action: Action,
 }
 impl SaveRequest {
     fn id(&self) -> u64 {
-        self.data.catalog.documents[self.row].work.id
+        self.work.id
     }
 }
 
 impl Browser {
-    pub(super) fn queued_ids(&self) -> HashSet<u64> {
-        self.queue.iter().map(SaveRequest::id).collect()
+    // Keep downloads that finished during the scan. Once the inventory
+    // contains the same files, it owns the only copy of those page paths.
+    pub(super) fn reconcile_downloads(&mut self, inventory: &Library) {
+        self.downloads
+            .retain(|id, pages| inventory.files.get(id) != Some(pages));
+    }
+
+    pub(super) fn busy(&self, id: u64) -> bool {
+        self.active.contains(&id) || self.queued.contains_key(&id)
+    }
+
+    pub(super) fn queued_count(&self) -> usize {
+        self.queued.len()
+    }
+
+    fn enqueue(&mut self, request: SaveRequest) {
+        // One Shift-click can enqueue both a bookmark and a download.
+        *self.queued.entry(request.id()).or_default() += 1;
+        if matches!(request.action, Action::Download) {
+            self.pending_downloads.push_back(request);
+        } else {
+            self.pending_mutations.push_back(request);
+        }
+    }
+
+    fn dequeue(&mut self, limit: usize) -> Option<SaveRequest> {
+        let request = if self.active.len() < limit && !self.pending_downloads.is_empty() {
+            self.pending_downloads.pop_front()?
+        } else if self.mutations.len() < limit {
+            self.pending_mutations.pop_front()?
+        } else {
+            return None;
+        };
+        let id = request.id();
+        let remaining = self.queued.get_mut(&id).unwrap();
+        *remaining -= 1;
+        if *remaining == 0 {
+            self.queued.remove(&id);
+        }
+        Some(request)
     }
 }
 
@@ -671,24 +884,23 @@ impl Desktop {
         let Some(hit) = self.hits.get(i) else { return };
         let id = hit.key.id;
         if self.browser.mutations.contains(&id)
-            || self.browser.active.contains(&id)
+            || self.browser.busy(id)
             || self.browser.transfers.snapshot().contains_key(&id)
-            || self.browser.queue.iter().any(|item| item.id() == id)
         {
             return;
         }
+        let work = Arc::new(self.library.catalog.documents[hit.row].work.clone());
         let request = |action| SaveRequest {
-            data: self.library.clone(),
-            row: hit.row,
+            work: work.clone(),
             page,
             action,
         };
         // The CDN transfer is independent of the account mutation. A slow
         // like response or bookmark store must not hold a download slot.
         if matches!(action, Action::Bookmark(true)) && !self.downloaded(id) {
-            self.browser.queue.push_back(request(Action::Download));
+            self.browser.enqueue(request(Action::Download));
         }
-        self.browser.queue.push_back(request(action));
+        self.browser.enqueue(request(action));
         self.save_next(cx);
         cx.notify()
     }
@@ -697,8 +909,8 @@ impl Desktop {
         self.browser
             .downloads
             .get(&id)
-            .or_else(|| self.library.files.get(&id))
             .or_else(|| self.browser.local.as_ref()?.files.get(&id))
+            .or_else(|| self.library.files.get(&id))
     }
     pub(super) fn downloaded(&self, id: u64) -> bool {
         self.files(id).is_some_and(|p| !p.is_empty())
@@ -706,16 +918,7 @@ impl Desktop {
 
     fn save_next(&mut self, cx: &mut Context<Self>) {
         let limit = self.preferences.download_concurrency.clamp(1, 12);
-        while let Some(pos) = self
-            .browser
-            .queue
-            .iter()
-            .position(|item| match item.action {
-                Action::Download => self.browser.active.len() < limit,
-                _ => self.browser.mutations.len() < limit,
-            })
-        {
-            let request = self.browser.queue.remove(pos).unwrap();
+        while let Some(request) = self.browser.dequeue(limit) {
             let id = request.id();
             if matches!(request.action, Action::Download) {
                 self.browser.active.insert(id);
@@ -734,16 +937,10 @@ impl Desktop {
     }
 
     fn save_one(&mut self, request: SaveRequest, cx: &mut Context<Self>) {
-        let SaveRequest {
-            data,
-            row,
-            page,
-            action,
-        } = request;
+        let SaveRequest { work, page, action } = request;
         let settings = self.preferences.clone();
         let client = self.browser.client.clone();
         let transfers = self.browser.transfers.clone();
-        let work = data.catalog.documents[row].work.clone();
         let id = work.id;
         let key = PageKey { id, page };
         let download = matches!(action, Action::Download);
@@ -756,14 +953,14 @@ impl Desktop {
                         .gallery_path
                         .clone()
                         .unwrap_or_else(core::default_gallery_dir);
-                    if let Action::Correct(operation, text) = &action {
-                        let edits = data.index.correction(key, *operation, text)?;
+                    if let Action::Correct(change) = &action {
+                        let (before, edits) = change.as_ref();
                         intelligence::indexer::edit_checked(
                             &AppPaths::discover(),
                             &gallery,
                             key,
-                            data.index.edits.get(&key).unwrap_or(&Default::default()),
-                            &edits,
+                            before,
+                            edits,
                         )?;
                     } else {
                         runtime().block_on(async {
@@ -772,6 +969,7 @@ impl Desktop {
                                 .await
                                 .worker(&settings, media::is_pixiv(id))
                                 .await?;
+                            let work = Arc::try_unwrap(work).unwrap_or_else(|work| (*work).clone());
                             match action {
                                 Action::Download => {
                                     worker.download(&settings, work, transfers).await
@@ -816,7 +1014,8 @@ impl Desktop {
                                 }
                             }
                             Action::Bookmark(add) => {
-                                this.browser.marks.insert(id, add);
+                                Arc::make_mut(&mut this.browser.marks).insert(id, add);
+                                this.browser.revision += 1;
                             }
                             Action::Follow(user, add) => {
                                 this.browser.follows.insert(user, add);
@@ -866,7 +1065,7 @@ impl Desktop {
                                     .gallery_path
                                     .clone()
                                     .unwrap_or_else(core::default_gallery_dir);
-                                intelligence::indexer::run(
+                                let warning = intelligence::indexer::run(
                                     &AppPaths::discover(),
                                     &gallery,
                                     &settings.local_ai,
@@ -874,7 +1073,11 @@ impl Desktop {
                                     &Default::default(),
                                     |_| {},
                                 )
-                                .err()
+                                .err();
+                                // The one-shot model session and temporary index
+                                // are gone. Release their pages before reloading.
+                                pixiv_manager::platform::memory::release_unused_memory();
+                                warning
                             } else {
                                 None
                             };
@@ -893,10 +1096,7 @@ impl Desktop {
             let _ = this.update(cx, |d, cx| {
                 d.browser.refreshing = false;
                 match result {
-                    Some(Ok(data)) => {
-                        d.discard_feeds();
-                        d.publish_local(data, cx);
-                    }
+                    Some(Ok(data)) => d.publish_local(data, cx),
                     Some(Err(e)) => d.notice = e,
                     None => {
                         d.browser.dirty = true;
@@ -913,7 +1113,274 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
-    use super::PageProgress;
+    use super::{
+        intelligence, media, Arc, BTreeMap, BookmarkedDisplay, Desktop, Feed, FeedPage, HashSet,
+        Library, PageBuilder, PageKey, PageProgress, Scope, SearchPlan, SearchSpec,
+    };
+    use gpui_kit::TestAppContext;
+    use pixiv_manager::test_util::mock_illust;
+
+    fn plan(text: &str) -> Arc<SearchPlan> {
+        let spec = SearchSpec {
+            scope: Scope::Combined,
+            ..Default::default()
+        };
+        Arc::new(SearchPlan::compile(text, spec).unwrap())
+    }
+
+    fn start_feed(d: &mut Desktop, feed: Feed, local: Library) {
+        d.offline();
+        d.browser.local = Some(Arc::new(local));
+        d.browser.feed = Some(feed);
+        d.spec.scope = Scope::Combined;
+        let mut first = PageBuilder::new(d, false).prepare(
+            d.browser.feed.as_ref().unwrap(),
+            d.browser.local.as_ref().unwrap(),
+            (*d.preferences).clone(),
+            None,
+            vec![],
+            None,
+        );
+        assert!(d.browser.advance_page(&mut first, false));
+        d.replace_library(Arc::new(first.data));
+    }
+
+    fn batch(d: &Desktop, ids: impl IntoIterator<Item = u64>) -> FeedPage {
+        let builder = PageBuilder::new(d, true);
+        assert!(builder.append && builder.prior.is_none());
+        let works = ids
+            .into_iter()
+            .map(|id| {
+                let mut work = mock_illust(id);
+                work.image_urls = None;
+                work
+            })
+            .collect();
+        builder.prepare(
+            d.browser.feed.as_ref().unwrap(),
+            d.browser.local.as_ref().unwrap(),
+            (*d.preferences).clone(),
+            None,
+            works,
+            None,
+        )
+    }
+
+    #[gpui_kit::test]
+    fn incremental_pages_preserve_rows_evidence_and_live_queries(cx: &mut TestAppContext) {
+        let (view, cx) = crate::tests::window(cx);
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            view.update(cx, |d, cx| {
+                let mut local = Library::default();
+                for id in [1, 9] {
+                    for page in [2, 5] {
+                        let key = PageKey { id, page };
+                        local.index.pages.push(intelligence::Page {
+                            key,
+                            path: Default::default(),
+                            width: 10,
+                            height: 10,
+                            embedding: vec![0.5],
+                            identity: vec![],
+                            tags: vec![],
+                        });
+                        if page == 5 {
+                            local
+                                .index
+                                .edits
+                                .entry(key)
+                                .or_default()
+                                .add
+                                .insert("bird".into(), false);
+                        }
+                    }
+                    local
+                        .files
+                        .insert(id, BTreeMap::from([(2, "2.jpg".into())]));
+                    local.previews.insert(id, "preview.jpg".into());
+                    local.catalog.palettes.insert(id, vec![[1, 2, 3]]);
+                }
+                start_feed(d, Feed::Following, local);
+                d.browser.page_plan = Some(plan("correction:bird is:downloaded"));
+                let first = batch(d, [9, 8]);
+                d.browser.staged = Some(first);
+                d.try_append_page(cx);
+                assert_eq!(d.hits[0].key, PageKey { id: 9, page: 5 });
+                let title = d.library.catalog.documents[0].work.title().as_ptr();
+                assert_eq!(d.library.catalog.bookmark_ids(), &HashSet::from([8]));
+                d.gallery.cursor = Some(0);
+                d.gallery.selection.insert(9);
+                let second = batch(d, [8, 1, 1, 2]);
+                assert_eq!(second.data.catalog.documents.len(), 2);
+                d.browser.staged = Some(second);
+                d.try_append_page(cx);
+                assert!(!d.browser.filtering);
+                assert_eq!(d.library.catalog.documents[0].work.title().as_ptr(), title);
+                assert_eq!(d.library.catalog.bookmark_ids(), &HashSet::from([2, 8]));
+                assert_eq!(
+                    d.library.catalog.suggestions("#cat", 4),
+                    [("#cat".into(), 4)]
+                );
+                assert_eq!(
+                    d.hits
+                        .iter()
+                        .map(|h| (h.row, h.key.id, h.key.page))
+                        .collect::<Vec<_>>(),
+                    [(0, 9, 5), (2, 1, 5)]
+                );
+                assert_eq!(d.library.index.pages.len(), 4);
+                for hit in d.hits.iter() {
+                    assert_eq!(d.library.index.page(hit.key).unwrap().embedding, [0.5]);
+                    assert!(d.library.index.edits.contains_key(&hit.key));
+                    assert!(d.library.previews.contains_key(&hit.key.id));
+                    assert_eq!(d.library.catalog.palettes[&hit.key.id], [[1, 2, 3]]);
+                }
+                // A search still owns the old data. Its completion must publish
+                // the new query over all rows, ignoring the page's cached hits.
+                let reader = d.library.clone();
+                d.browser.staged = Some(batch(d, [3, 4]));
+                d.browser.pending = true;
+                d.restore_query("views:>150 order:views".into(), w, cx);
+                d.try_append_page(cx);
+                assert!(d.browser.pending);
+                assert_eq!(d.library.catalog.documents.len(), 4);
+                drop(reader);
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let d = view.read(cx);
+            assert!(!d.browser.pending && !d.browser.filtering);
+            assert_eq!(
+                d.hits.iter().map(|h| h.key.id).collect::<Vec<_>>(),
+                [9, 8, 4, 3, 2]
+            );
+            assert_eq!(d.gallery.cursor, Some(0));
+            assert!(d.gallery.selection.contains(&9));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn hidden_and_interleaved_pages_keep_provider_progress(cx: &mut TestAppContext) {
+        let (view, cx) = crate::tests::window(cx);
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            view.update(cx, |d, _| {
+                start_feed(d, Feed::BilibiliUsers, Library::default());
+                Arc::make_mut(&mut d.preferences).bookmarked_display = BookmarkedDisplay::Hide;
+                Arc::make_mut(&mut d.browser.marks).insert(media::bilibili_key(2), false);
+                let key = media::bilibili_key;
+                for ids in [[key(7), key(1), key(2)], [key(5), key(1), key(8)]] {
+                    let mut page = batch(d, ids);
+                    assert!(d.browser.advance_page(&mut page, true));
+                    Arc::get_mut(&mut d.library).unwrap().append_feed(page.data);
+                }
+                assert_eq!(d.browser.progress.works.len(), 5);
+                let run = |text| {
+                    plan(text)
+                        .execute(
+                            &d.library.catalog,
+                            &d.library.index,
+                            &Default::default(),
+                            || false,
+                        )
+                        .into_iter()
+                        .map(|h| (h.row, media::native_id(h.key.id)))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(run(""), [(0, 7), (3, 5), (2, 2), (1, 1)]);
+                assert_eq!(run("+#cat order:id_asc"), [(1, 1), (2, 2), (3, 5), (0, 7)]);
+                for text in ["age:<7d", "order:date", "cat", "similar:7"] {
+                    assert!(!plan(text).can_append_page());
+                }
+                d.discard_feeds();
+                let builder = PageBuilder::new(d, true);
+                assert!(!builder.append && builder.prior.is_some());
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    #[ignore = "synthetic continuous feed pagination timings"]
+    fn desktop_pagination(cx: &mut TestAppContext) {
+        let (view, cx) = crate::tests::window(cx);
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            view.update(cx, |d, cx| {
+                start_feed(d, Feed::Following, Library::default());
+                d.browser.page_plan = Some(plan(""));
+                let mut times = vec![];
+                for page in 0..2000 {
+                    let start = std::time::Instant::now();
+                    d.browser.staged = Some(batch(d, (page * 50 + 1)..=(page * 50 + 50)));
+                    d.try_append_page(cx);
+                    times.push(start.elapsed());
+                    if matches!(page, 19 | 199 | 1999) {
+                        let mut last = times[times.len() - 20..].to_vec();
+                        last.sort_unstable();
+                        println!(
+                            "{} works, median of last 20 pages {:?}",
+                            d.hits.len(),
+                            last[10]
+                        );
+                    }
+                }
+                assert_eq!(d.hits.len(), 100_000);
+                assert_eq!(d.hits.last().unwrap().row, 99_999);
+            })
+        });
+    }
+
+    #[test]
+    fn paired_saves_keep_membership_until_both_leave_the_queue() {
+        use super::*;
+        let mut browser = Browser::default();
+        let work = Arc::new(pixiv_manager::test_util::mock_illust(4));
+        for action in [Action::Download, Action::Bookmark(true)] {
+            browser.enqueue(SaveRequest {
+                work: work.clone(),
+                page: 0,
+                action,
+            });
+        }
+        browser.active.insert(12);
+        assert!(matches!(
+            browser.dequeue(1).unwrap().action,
+            Action::Bookmark(true)
+        ));
+        assert!(browser.busy(4));
+        assert!(browser.dequeue(1).is_none());
+        browser.active.clear();
+        assert!(matches!(
+            browser.dequeue(1).unwrap().action,
+            Action::Download
+        ));
+        assert!(!browser.busy(4));
+    }
+
+    #[test]
+    fn inventory_only_absorbs_confirmed_downloads() {
+        use super::*;
+        let mut browser = Browser::default();
+        let mut inventory = Library::default();
+        let pages = BTreeMap::from([(0, std::path::PathBuf::from("0.jpg"))]);
+        inventory.files.insert(1, pages.clone());
+        inventory.files.insert(2, pages.clone());
+        for id in 1..=3 {
+            browser.downloads.insert(id, pages.clone());
+        }
+        browser
+            .downloads
+            .get_mut(&2)
+            .unwrap()
+            .insert(1, "1.jpg".into());
+        browser.reconcile_downloads(&inventory);
+        assert!(!browser.downloads.contains_key(&1));
+        assert_eq!(browser.downloads[&2].len(), 2);
+        assert_eq!(browser.downloads[&3], pages);
+    }
+
     #[test]
     fn pagination_requires_fresh_ids_and_fresh_cursors() {
         let mut p = PageProgress::default();

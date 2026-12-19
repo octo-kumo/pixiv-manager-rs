@@ -17,6 +17,26 @@ pub(super) struct State {
     pub message: String,
 }
 
+impl State {
+    pub(super) fn close(&mut self, cx: &mut App) {
+        if self.busy || self.waiting || self.rendered.is_some() {
+            self.reset(cx);
+        }
+    }
+
+    fn reset(&mut self, cx: &mut App) {
+        if let Some(image) = self.rendered.take() {
+            cx.drop_image(image, None);
+        }
+        // Invalidate any merge or rotation still running in the background.
+        *self = Self {
+            generation: self.generation + 1,
+            checked: self.checked,
+            ..Default::default()
+        };
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Edit {
     Turn(i8),
@@ -77,18 +97,12 @@ impl Desktop {
         let Some((i, page)) = self.viewer else { return };
         let id = self.hits[i].key.id;
         let twitter = media::is_twitter(id);
-        self.transform.generation += 1;
-        let generation = self.transform.generation;
         if edit.is_none() {
-            if let Some(old) = self.transform.rendered.take() {
-                cx.drop_image(old, None);
-            }
-            self.transform = State {
-                generation,
-                checked: self.transform.checked,
-                ..Default::default()
-            };
+            self.transform.reset(cx);
+        } else {
+            self.transform.generation += 1;
         }
+        let generation = self.transform.generation;
         if twitter && !self.preferences.twitter_viewer_tools {
             return;
         }

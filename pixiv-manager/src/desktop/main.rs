@@ -97,9 +97,7 @@ impl Desktop {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::watch_memory(cx);
         cx.on_release(|d, cx| {
-            for (_, image) in d.browser.originals.drain(..) {
-                image.release_asset(cx);
-            }
+            d.browser.set_viewer_image(None, cx);
             if let Err(e) = d.changes.flush() {
                 log::error!("Could not save settings on exit: {e}");
             }
@@ -191,8 +189,7 @@ impl Desktop {
                         this.sync_options(window, cx);
                         this.apply_theme(window, cx);
                         if this.browser.feed.is_some() {
-                            this.browser.local = Some(Arc::new(library));
-                            cx.notify()
+                            this.publish_local(Arc::new(library), cx);
                         } else {
                             this.replace_library(Arc::new(library));
                             if this.browser.untouched() {
@@ -269,7 +266,9 @@ impl Desktop {
             .unwrap_or(&self.library)
     }
     fn publish_local(&mut self, data: Arc<Library>, cx: &mut Context<Self>) {
+        self.discard_feeds();
         if self.browser.feed.is_some() {
+            self.browser.reconcile_downloads(&data);
             self.browser.local = Some(data);
             cx.notify();
         } else {
@@ -279,6 +278,7 @@ impl Desktop {
     }
     fn replace_library(&mut self, data: Arc<Library>) {
         self.incoming = None;
+        self.browser.reset_page();
         self.browser.filtering = false;
         // Hit rows are offsets into one specific catalog.
         self.viewer = None;
@@ -293,16 +293,26 @@ impl Desktop {
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.browser.filtering = true;
+        self.browser.page_plan = None;
         let serial = self.serial.clone();
         let ticket = serial.fetch_add(1, Ordering::Relaxed) + 1;
         let text = self.input.read(cx).value();
-        let data = self.incoming.as_ref().unwrap_or(&self.library).clone();
         let query_backend = self.preferences.local_ai.query_backend();
         let spec = self.spec.clone();
         let newest =
             spec.scope == Scope::Bookmarks && text.trim().is_empty() && !self.editor.relevance;
         let session = self.session.clone();
         cx.spawn(async move |this, cx| {
+            // Programmatic edits can also emit InputEvent::Change in the
+            // same turn. Discard superseded work before dispatching it.
+            if ticket != serial.load(Ordering::Relaxed) {
+                return;
+            }
+            let Ok(data) =
+                this.read_with(cx, |d, _| d.incoming.as_ref().unwrap_or(&d.library).clone())
+            else {
+                return;
+            };
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -337,10 +347,12 @@ impl Desktop {
                     Ok((
                         plan.execute(&data.catalog, &data.index, &ranking, cancelled),
                         note,
+                        plan.can_append_page().then(|| Arc::new(plan)),
                     ))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.try_append_page(cx);
                 if ticket != this.serial.load(Ordering::Relaxed) {
                     return;
                 }
@@ -349,7 +361,10 @@ impl Desktop {
                     return;
                 }
                 match result {
-                    Ok((hits, note)) => {
+                    Ok((hits, note, plan)) => {
+                        if !matches!(this.browser.feed, Some(Feed::BilibiliUsers)) {
+                            this.browser.page_plan = plan;
+                        }
                         this.gallery.menu = None;
                         // Publish the catalog and matching rows together. A background
                         // scan or a page append must never close an open work.
@@ -359,12 +374,16 @@ impl Desktop {
                         };
                         this.viewer = this.viewer.and_then(|(i, page)| Some((locate(i)?, page)));
                         this.gallery.cursor = this.gallery.cursor.and_then(locate);
-                        let appended = this.browser.feed.is_some() && this.incoming.is_some();
+                        let appended = std::mem::take(&mut this.browser.publishing)
+                            || (this.browser.feed.is_some() && this.incoming.is_some());
                         let added_results = hits.len() > this.hits.len();
                         if let Some(data) = this.incoming.take() {
+                            if !appended {
+                                this.browser.reconcile_downloads(&data);
+                            }
                             this.gallery.retry_missing();
                             this.library = data;
-                        } else {
+                        } else if !appended {
                             this.gallery.selection.clear();
                         }
                         this.hits = Arc::new(hits);
@@ -854,6 +873,13 @@ impl Render for Desktop {
         if self.gallery.clock.show {
             self.motion.request(window);
         }
+        if self.viewer.is_none() {
+            self.browser.set_viewer_image(None, cx);
+            self.browser.loading = None;
+            self.transform.close(cx);
+            self.preload(None, window, cx);
+        }
+        self.watch_transfers(cx);
         if self.manager.open {
             return root
                 .child(self.settings_panel(cx))
@@ -861,13 +887,8 @@ impl Render for Desktop {
                     d.child(self.diagnostics(window, cx))
                 });
         }
-        if self.viewer.is_some()
-            && (!self.browser.active.is_empty() || self.browser.loading.is_some())
-        {
-            self.motion.request(window);
-        }
-        self.preload(self.viewer, window, cx);
         let root = if let Some((i, page)) = self.viewer {
+            self.preload(self.viewer, window, cx);
             root.child(self.viewer(i, page, window, cx))
         } else {
             self.gallery_panel(root, window, cx)
@@ -893,10 +914,8 @@ impl Desktop {
             },
         );
         self.advance_scroll(window);
-        let data = self.library.clone();
         let preferences = self.preferences.clone();
-        let hits = self.hits.clone();
-        let count = hits.len();
+        let count = self.hits.len();
         let available = (width - sidebar).max(1.);
         let cols = (available / self.grid as f32).floor().max(1.) as usize;
         let side = available / cols as f32;
@@ -912,21 +931,20 @@ impl Desktop {
         let dim_marked = self.browser.feed.is_some()
             && !matches!(self.browser.feed, Some(Feed::Likes | Feed::PixivBookmarks))
             && preferences.bookmarked_display == pixiv_manager::app::state::BookmarkedDisplay::Dim;
-        let progress = self.browser.transfers.snapshot();
-        if !self.browser.active.is_empty() || !progress.is_empty() {
-            self.motion.request(window);
-        }
-        let busy = self.browser.active.clone();
-        let queued = self.browser.queued_ids();
-        let marks = self.browser.marks.clone();
-        let downloaded_now: HashSet<_> = self.browser.downloads.keys().copied().collect();
-        let selection = self.gallery.selection.clone();
         let cursor = self.gallery.cursor.filter(|_| self.gallery.keyboard_cursor);
         let glow = self.motion.edge_glow(window);
+        self.gallery.visible.clear();
         let gallery = uniform_list("works", count.div_ceil(cols), move |range, window, cx| {
-            let tiles = view
-                .update(cx, |this, cx| this.prepare_tiles(range.clone(), cols, cx))
-                .unwrap_or_default();
+            let Some(entity) = view.upgrade() else {
+                return vec![];
+            };
+            let first = range.start * cols;
+            let tiles = entity.update(cx, |this, cx| this.prepare_tiles(range.clone(), cols, cx));
+            // Look up just the visible IDs. Copying the session's downloads,
+            // marks and selection here makes every animation scale with them.
+            let desktop = entity.read(cx);
+            let browser = &desktop.browser;
+            let hits = &desktop.hits;
             range
                 .map(|row| {
                     let scrolling = view.clone();
@@ -939,17 +957,18 @@ impl Desktop {
                         });
                     for i in row * cols..((row + 1) * cols).min(hits.len()) {
                         let hit = &hits[i];
-                        let work = &data.catalog.documents[hit.row].work;
+                        let work = &desktop.library.catalog.documents[hit.row].work;
                         let view = view.clone();
-                        let marked = marks
+                        let marked = browser
+                            .marks
                             .get(&work.id)
                             .copied()
                             .unwrap_or_else(|| work.bookmarked());
-                        let downloaded =
-                            downloaded_now.contains(&work.id) || data.files.contains_key(&work.id);
-                        let path = tiles.get(&i).map(|t| t.image.clone());
+                        let files = desktop.files(work.id);
+                        let preview = tiles[i - first].as_ref();
                         let context = view.clone();
-                        let active = cursor == Some(i) || selection.contains(&work.id);
+                        let active =
+                            cursor == Some(i) || desktop.gallery.selection.contains(&work.id);
                         let mut tile = div()
                             .relative()
                             .size(px(side))
@@ -958,16 +977,11 @@ impl Desktop {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .when_some(path.clone(), |d, p| {
-                                let (width, height, x, y) = grid.crop(
-                                    i,
-                                    work.id,
-                                    &preferences,
-                                    tiles[&i].dimensions,
-                                    window,
-                                );
+                            .when_some(preview, |d, p| {
+                                let (width, height, x, y) =
+                                    grid.crop(i, work.id, &preferences, p.dimensions, window);
                                 d.child(
-                                    img(p)
+                                    img(p.image.clone())
                                         .absolute()
                                         .left(px(x))
                                         .top(px(y))
@@ -976,7 +990,7 @@ impl Desktop {
                                         .object_fit(ObjectFit::Cover),
                                 )
                             })
-                            .when(path.is_none(), |d| {
+                            .when(preview.is_none(), |d| {
                                 d.child(
                                     div()
                                         .text_sm()
@@ -995,7 +1009,7 @@ impl Desktop {
                                     .items_center()
                                     .justify_center()
                                     .when_some(
-                                        tiles.get(&i).and_then(|t| t.blurred.clone()),
+                                        preview.and_then(|t| t.blurred.clone()),
                                         |d, image| {
                                             d.child(
                                                 // Clip one texel on every edge so bilinear
@@ -1026,12 +1040,10 @@ impl Desktop {
                             mixed,
                             side,
                             marked,
-                            downloaded,
-                            busy: busy.contains(&work.id) || queued.contains(&work.id),
-                            pages: work
-                                .page_count()
-                                .max(data.files.get(&work.id).map_or(0, BTreeMap::len)),
-                            average: tiles.get(&i).map(|t| t.average).unwrap_or([30, 37, 49]),
+                            downloaded: files.is_some(),
+                            busy: browser.busy(work.id),
+                            pages: work.page_count().max(files.map_or(0, BTreeMap::len)),
+                            average: preview.map(|t| t.average).unwrap_or([30, 37, 49]),
                         };
                         tile = tile.child(info.render(&preferences, view.clone()));
                         if glow > 0. {
@@ -1063,7 +1075,7 @@ impl Desktop {
                                     .border_color(rgb(0x72baff)),
                             );
                         }
-                        if let Some(&fraction) = progress.get(&work.id) {
+                        if let Some(&fraction) = browser.displayed_progress.get(&work.id) {
                             tile = tile.child(gallery::progress_bar(fraction, cx));
                         }
                         line = line.child(
@@ -1098,9 +1110,14 @@ impl Desktop {
             (-f32::from(self.scroll.0.borrow().base_handle.offset().y) / side).floor() as usize,
         ))
         .track_scroll(&self.scroll)
-        .on_mouse_move(|_, window, _| {
-            intelligence::runtime::interacting();
-            window.refresh()
+        .on_mouse_move({
+            let track_pointer = self.preferences.parallax && self.preferences.parallax_mouse;
+            move |_, window, _| {
+                intelligence::runtime::interacting();
+                if track_pointer {
+                    window.refresh()
+                }
+            }
         })
         .flex_1()
         .w_full();

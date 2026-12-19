@@ -135,9 +135,10 @@ map to pan. Click the map to jump to a location. Press 0 to fit again.
 | Show shortcuts or close the viewer | F1 or Escape |
 
 Use ⌘ in place of Ctrl on macOS. For multi-page works, you can also type
-a page number into the floating selector and press Enter. The viewer
-keeps recent pages in memory and stores originals within the image cache
-budget. Adjust the number of upcoming pages under Settings → Viewer.
+a page number into the floating selector and press Enter. The viewer keeps
+recent online pages in compressed form and releases their decoded pixels
+as you move on. Originals on disk count toward the image cache budget.
+Adjust the number of upcoming pages under Settings → Viewer.
 
 On Twitter posts the floating tools combine images side by side or
 vertically, rotate a page or combined image, and reset all edits.
@@ -164,6 +165,12 @@ priorities, retry failures and cancel pending jobs. Type a value from 1 to
 12 in **Concurrent downloads**. Progress appears along the top edge of
 each downloading tile. F3 toggles a floating overlay with a frame-time
 chart, memory, gallery, cache, download and index statistics.
+
+On Linux with glibc, the desktop asks the allocator to return unused memory
+every 20 seconds and after automatic indexing. Allow a full interval after
+a job finishes when checking memory in F3. The active library and loaded
+models still use RAM. To unload a resident image model, choose **Unload**
+next to it under Settings → Models.
 
 ## Data and recovery
 
@@ -232,6 +239,9 @@ limits crash backtraces. Use the profiling profile for stack traces.
 Native builds on glibc 2.36 and above also use ELF relative relocation
 tables (RELR) and require a compatible loader. These sizes are for the
 executables themselves, without compression.
+
+See [Desktop performance and scaling](performance.md) for search, redraw,
+queue and memory measurements with synthetic data.
 
 ### Earlier library and indexing benchmarks
 

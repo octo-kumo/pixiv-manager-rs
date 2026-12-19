@@ -40,13 +40,24 @@ impl Options {
 
 impl Index {
     pub fn page(&self, key: PageKey) -> Option<&Page> {
-        self.pages
+        let pages = if self.feed_ranges.is_empty() {
+            &self.pages[..]
+        } else {
+            self.post(key.id)
+        };
+        pages
             .binary_search_by_key(&key, |p| p.key)
             .ok()
-            .map(|i| &self.pages[i])
+            .map(|i| &pages[i])
     }
 
     pub fn post(&self, id: u64) -> &[Page] {
+        if !self.feed_ranges.is_empty() {
+            return self
+                .feed_ranges
+                .get(&id)
+                .map_or(&[], |range| &self.pages[range.clone()]);
+        }
         let start = self.pages.partition_point(|p| p.key.id < id);
         let pages = &self.pages[start..];
         &pages[..pages.partition_point(|p| p.key.id == id)]

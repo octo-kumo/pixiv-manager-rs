@@ -12,7 +12,7 @@ use crate::{
 };
 use pixivj_rs::model::Illustration;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ops::Range,
 };
 
@@ -69,6 +69,8 @@ pub struct SearchDocument {
     pub work: Illustration,
     pub bookmarked: bool,
     text: String,
+    first_page: usize,
+    multiple_pages: bool,
 }
 #[derive(Debug, Clone)]
 pub struct SearchHit {
@@ -77,6 +79,11 @@ pub struct SearchHit {
     pub score: f32,
     pub reasons: Vec<String>,
 }
+type FeedOrder = (
+    std::cmp::Reverse<Option<chrono::DateTime<chrono::Utc>>>,
+    usize,
+);
+
 #[derive(Default)]
 pub struct Catalog {
     pub documents: Vec<SearchDocument>,
@@ -84,15 +91,24 @@ pub struct Catalog {
     bookmarks: usize,
     bookmark_ids: std::sync::OnceLock<HashSet<u64>>,
     translations: HashMap<String, HashSet<String>>,
-    tags: BTreeMap<String, Vec<Posting>>,
+    tags: BTreeMap<String, Postings>,
     attributes: BTreeMap<String, usize>,
     pub palettes: HashMap<u64, Vec<[u8; 3]>>,
+    // Multi-user feeds interleave dates across requests. Keep row offsets
+    // stable even when a newer post belongs ahead of an earlier page.
+    chronological: BTreeSet<FeedOrder>,
 }
 const PROVIDER: u8 = 1;
 const TRANSLATED: u8 = 2;
 const AUTO: u8 = 4;
 const EDIT: u8 = 8;
 const CHARACTER: u8 = 16;
+
+#[derive(Default)]
+struct Postings {
+    items: Vec<Posting>,
+    works: usize,
+}
 
 struct Posting {
     row: usize,
@@ -130,7 +146,12 @@ impl Catalog {
             let row = catalog.documents.len();
             catalog.bookmarks += usize::from(bookmarked);
             let mut add = |tag: String, page, source, confidence| {
-                catalog.tags.entry(tag).or_default().push(Posting {
+                let posts = catalog.tags.entry(tag).or_default();
+                // Provider, translated and page tags for a work are contiguous.
+                if posts.items.last().map(|p| p.row) != Some(row) {
+                    posts.works += 1;
+                }
+                posts.items.push(Posting {
                     row,
                     page,
                     source,
@@ -161,7 +182,8 @@ impl Catalog {
                 }
                 add(name, None, PROVIDER, 1.);
             }
-            for page in index.post(work.id) {
+            let pages = index.post(work.id);
+            for page in pages {
                 let edits = index.edits.get(&page.key);
                 for tag in effective_tags(index, page) {
                     let manual = edits.is_some_and(|e| {
@@ -204,10 +226,55 @@ impl Catalog {
                 work,
                 bookmarked,
                 text,
+                first_page: pages.first().map_or(0, |p| p.key.page),
+                multiple_pages: pages.len() > 1,
             });
         }
         catalog
     }
+
+    pub(crate) fn order_feed_by_date(&mut self) {
+        self.chronological = self
+            .documents
+            .iter()
+            .enumerate()
+            .map(|(row, doc)| (std::cmp::Reverse(doc.work.create_date), row))
+            .collect();
+    }
+
+    /// Merge a disjoint provider page. Feed bookmarks are flags on individual
+    /// documents, separate from the offline bookmark prefix used for relevance.
+    pub(crate) fn append_feed(&mut self, page: Self) {
+        let offset = self.documents.len();
+        self.chronological.extend(
+            page.chronological
+                .into_iter()
+                .map(|(date, row)| (date, offset + row)),
+        );
+        if let Some(ids) = self.bookmark_ids.get_mut() {
+            ids.extend(
+                page.documents
+                    .iter()
+                    .filter(|d| d.bookmarked)
+                    .map(|d| d.work.id),
+            );
+        }
+        self.documents.extend(page.documents);
+        self.downloaded.extend(page.downloaded);
+        self.palettes.extend(page.palettes);
+        for (tag, mut posts) in page.tags {
+            let dest = self.tags.entry(tag).or_default();
+            dest.works += posts.works;
+            for post in &mut posts.items {
+                post.row += offset;
+            }
+            dest.items.extend(posts.items);
+        }
+        for (name, count) in page.attributes {
+            *self.attributes.entry(name).or_default() += count;
+        }
+    }
+
     pub fn suggestions(&self, text: &str, cursor: usize) -> Vec<(String, usize)> {
         self.completions(text, cursor).1
     }
@@ -279,8 +346,13 @@ impl Catalog {
                     .range(key.clone()..)
                     .take_while(|(n, _)| n.starts_with(&key))
                 {
+                    if marker == "#" {
+                        matches.push((name, posts.works));
+                        continue;
+                    }
                     let mut last = None;
                     let n = posts
+                        .items
                         .iter()
                         .filter(|p| match marker {
                             "character:" => p.source & CHARACTER != 0,
@@ -505,6 +577,20 @@ impl SearchPlan {
         self
     }
 
+    /// Independent feed matches can be concatenated in provider order.
+    /// Ranking, explicit sorts and time-relative filters need all rows.
+    pub fn can_append_page(&self) -> bool {
+        self.spec.scope == Scope::Combined
+            && self.words.is_empty()
+            && self.intelligence.is_empty()
+            && self.metadata.tokens.iter().all(|token| match &token.kind {
+                Kind::Include(c) | Kind::Exclude(c) | Kind::AnyOf(c) => {
+                    !matches!(c, Cond::Num(query::NumField::Age, _))
+                }
+                _ => false,
+            })
+    }
+
     pub fn execute(
         &self,
         catalog: &Catalog,
@@ -523,23 +609,36 @@ impl SearchPlan {
             .map(|(rank, h)| (h.key, (rank, h)))
             .collect();
         let mut terms = Vec::new();
+        let mut required: Option<&[Posting]> = None;
         for term in &self.tags {
             let mut posts = HashSet::new();
-            let mut collect = |items: &Vec<Posting>| {
+            let mut collect = |items: &[Posting]| {
                 for p in items {
                     if p.source & term.mask != 0 && (!term.character || p.source & CHARACTER != 0) {
                         posts.insert((p.row, p.page));
                     }
                 }
             };
-            if term.tag.contains('*') {
-                for (name, items) in &catalog.tags {
+            if let Some((prefix, _)) = term.tag.split_once('*') {
+                for (name, posts) in catalog
+                    .tags
+                    .range(prefix.to_owned()..)
+                    .take_while(|(name, _)| name.starts_with(prefix))
+                {
                     if query::glob_match(&term.tag, name) {
-                        collect(items)
+                        collect(&posts.items)
                     }
                 }
-            } else if let Some(items) = catalog.tags.get(&term.tag) {
-                collect(items)
+            } else if let Some(posts) = catalog.tags.get(&term.tag) {
+                if !matches!(term.mode, '-' | '~')
+                    && required.map_or(true, |r| posts.items.len() < r.len())
+                {
+                    required = Some(&posts.items);
+                }
+                collect(&posts.items)
+            }
+            if posts.is_empty() && !matches!(term.mode, '-' | '~') {
+                return vec![];
             }
             terms.push((term, posts));
         }
@@ -558,21 +657,53 @@ impl SearchPlan {
             if self.spec.mode == Mode::Substring {
                 for (name, posts) in &catalog.tags {
                     if name.contains(&key) {
-                        collect(posts)
+                        collect(&posts.items)
                     }
                 }
             } else if let Some(posts) = catalog.tags.get(&key) {
-                collect(posts)
+                collect(&posts.items)
             }
         }
         let metadata_only =
             terms.is_empty() && self.words.is_empty() && self.intelligence.is_empty();
-        let mut hits = vec![];
+        // Opening the library or changing just the sort returns the entire
+        // scope. Reserve once in that case, without overallocating for filters.
+        let unfiltered = metadata_only
+            && self
+                .metadata
+                .tokens
+                .iter()
+                .all(|t| matches!(t.kind, Kind::Order(..)));
+        let capacity = match (unfiltered, self.spec.scope) {
+            (true, Scope::Bookmarks) => catalog.bookmarks,
+            (true, Scope::Combined) => catalog.documents.len(),
+            _ => 0,
+        };
+        let mut hits = Vec::with_capacity(capacity);
         let mut evidence = Vec::new();
-        for (row, doc) in catalog.documents.iter().enumerate() {
-            if row % 256 == 0 && cancel() {
+        // Every match must occur in the shortest mandatory posting list.
+        // Visit rows in catalog order for stable ties. Source, page and all
+        // other constraints still apply below, including wildcard terms.
+        let rows: Box<dyn Iterator<Item = usize> + '_> = match required {
+            _ if !catalog.chronological.is_empty() => {
+                Box::new(catalog.chronological.iter().map(|&(_, row)| row))
+            }
+            Some(posts) if posts.len() < catalog.documents.len() => {
+                let mut last = None;
+                Box::new(
+                    posts
+                        .iter()
+                        .map(|p| p.row)
+                        .filter(move |&row| last.replace(row) != Some(row)),
+                )
+            }
+            _ => Box::new(0..catalog.documents.len()),
+        };
+        for (visited, row) in rows.enumerate() {
+            if visited % 256 == 0 && cancel() {
                 return vec![];
             }
+            let doc = &catalog.documents[row];
             let work = &doc.work;
             if (self.spec.scope == Scope::Bookmarks && !doc.bookmarked)
                 || (self.spec.scope == Scope::Extra
@@ -582,14 +713,13 @@ impl SearchPlan {
             {
                 continue;
             }
+            // Catalog construction already found the first indexed page.
+            // Only a multi-page ranking needs to look up the rest again.
+            let key = PageKey {
+                id: work.id,
+                page: doc.first_page,
+            };
             if metadata_only {
-                let key = index.post(work.id).first().map_or(
-                    PageKey {
-                        id: work.id,
-                        page: 0,
-                    },
-                    |page| page.key,
-                );
                 hits.push(SearchHit {
                     row,
                     key,
@@ -606,15 +736,12 @@ impl SearchPlan {
                 .count();
             let mut best: Option<SearchHit> = None;
             let mut best_lexical = 0;
-            let pages = index.post(work.id);
-            for i in 0..pages.len().max(1) {
-                let key = pages.get(i).map_or(
-                    PageKey {
-                        id: work.id,
-                        page: 0,
-                    },
-                    |p| p.key,
-                );
+            let pages = if doc.multiple_pages {
+                index.post(work.id)
+            } else {
+                &[]
+            };
+            for key in std::iter::once(key).chain(pages.iter().skip(1).map(|p| p.key)) {
                 let mut any = None;
                 if !terms.iter().all(|(term, set)| {
                     let hit = set.contains(&(row, None)) || set.contains(&(row, Some(key.page)));
@@ -695,11 +822,15 @@ impl SearchPlan {
                 hits.push(hit);
             }
         }
+        if cancel() {
+            return vec![];
+        }
         // Fuse the metadata and tag rankings with ranked local retrieval. Stable
         // ties preserve collection order. Explicit order terms take precedence.
         if self.spec.mode == Mode::Smart {
             for channel in 0..2 {
-                evidence.sort_by_key(|(i, counts)| (std::cmp::Reverse(counts[channel]), *i));
+                evidence
+                    .sort_unstable_by_key(|(i, counts)| (std::cmp::Reverse(counts[channel]), *i));
                 for (rank, &(i, counts)) in evidence.iter().enumerate() {
                     if counts[channel] == 0 {
                         break;
@@ -819,6 +950,54 @@ mod tests {
         assert_eq!(run(Scope::Bookmarks, "~#hat ~#blue_hair").len(), 1);
         assert_eq!(run(Scope::Bookmarks, "-#blue_hair #hat")[0].key.page, 0);
         assert_eq!(catalog.suggestions("鳥 -#blu", 9)[0].0, "-#blue_hair");
+    }
+
+    #[test]
+    fn sparse_required_tags_keep_catalog_order_and_distinct_work_counts() {
+        let index = Index {
+            pages: [3, 7]
+                .into_iter()
+                .map(|page| Page {
+                    key: PageKey { id: 4, page },
+                    path: Default::default(),
+                    width: 100,
+                    height: 100,
+                    tags: vec![Tag {
+                        name: "rare_cat".into(),
+                        score: 1.,
+                        character: false,
+                    }],
+                    embedding: vec![],
+                    identity: vec![],
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut items: Vec<_> = (1..=10).rev().map(mock_illust).collect();
+        items[1].tags[0].name = "rare_cat".into();
+        items[1].tags[0].translated_name = Some("rare_cat".into());
+        let catalog = Catalog::new(items, vec![], &index);
+        assert_eq!(catalog.suggestions("#rare", 5), [("#rare_cat".into(), 2)]);
+        assert_eq!(
+            catalog.suggestions("auto:rare", 9),
+            [("auto:rare_cat".into(), 1)]
+        );
+        let run = |query| {
+            SearchPlan::compile(query, Default::default())
+                .unwrap()
+                .execute(&catalog, &index, &Default::default(), || false)
+                .into_iter()
+                .map(|hit| (hit.key.id, hit.key.page))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(run("+#rare_cat"), [(9, 0), (4, 3)]);
+        assert_eq!(run("+#rare*"), run("+#rare_cat"));
+        assert_eq!(run("+#cat auto:rare_cat"), [(4, 3)]);
+        assert_eq!(run("provider:rare_cat -#missing"), [(9, 0)]);
+        assert_eq!(run("~#missing ~#rare_cat"), [(9, 0), (4, 3)]);
+        assert_eq!(run("-#rare_cat").len(), 8);
+        assert_eq!(run("")[6], (4, 3));
+        assert!(run("+#missing").is_empty());
     }
 
     #[test]

@@ -7,7 +7,10 @@ use crate::{
     io::{self, library::BookmarkLibrary, paths::AppPaths},
     search::Catalog,
 };
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
 
 #[derive(Default)]
 pub struct Library {
@@ -23,6 +26,77 @@ pub struct Library {
     pub migration: String,
 }
 impl Library {
+    /// Build just one provider batch on a worker, borrowing the local index
+    /// for tag extraction before copying evidence for the visible works.
+    pub fn feed_page(
+        &self,
+        works: Vec<pixivj_rs::model::Illustration>,
+        marked: &HashSet<u64>,
+        chronological: bool,
+    ) -> Self {
+        let mut data = Self {
+            packed: self.packed.clone(),
+            ..Default::default()
+        };
+        data.index.vision = self.index.vision;
+        data.index.ensemble = self.index.ensemble;
+        data.catalog = Catalog::new(vec![], works, &self.index);
+        data.catalog.downloaded.clear();
+        if chronological {
+            data.catalog.order_feed_by_date();
+        }
+        for doc in &mut data.catalog.documents {
+            let id = doc.work.id;
+            let pages = self.index.post(id);
+            if !pages.is_empty() {
+                let start = data.index.pages.len();
+                data.index.pages.extend_from_slice(pages);
+                data.index
+                    .feed_ranges
+                    .insert(id, start..start + pages.len());
+                for page in pages {
+                    if let Some(edits) = self.index.edits.get(&page.key) {
+                        data.index.edits.insert(page.key, edits.clone());
+                    }
+                }
+            }
+            if let Some(preview) = self.previews.get(&id) {
+                data.previews.insert(id, preview.clone());
+            }
+            if let Some(colors) = self.catalog.palettes.get(&id) {
+                data.catalog.palettes.insert(id, colors.clone());
+            }
+            doc.bookmarked = marked.contains(&id);
+            doc.work.is_bookmarked = Some(doc.bookmarked);
+            if let Some(pages) = self.files.get(&id) {
+                data.files.insert(id, pages.clone());
+                data.catalog.downloaded.insert(id);
+            }
+        }
+        data
+    }
+
+    /// Append a prepared, non-overlapping page to an online library. Each
+    /// work's indexed pages stay contiguous and sorted within the work.
+    pub fn append_feed(&mut self, page: Self) {
+        self.settings = page.settings;
+        self.warning = page.warning;
+        self.packed = page.packed;
+        self.files.extend(page.files);
+        self.previews.extend(page.previews);
+        self.index.vision = page.index.vision;
+        self.index.ensemble = page.index.ensemble;
+        self.index.edits.extend(page.index.edits);
+        let offset = self.index.pages.len();
+        for (id, rows) in page.index.feed_ranges {
+            self.index
+                .feed_ranges
+                .insert(id, offset + rows.start..offset + rows.end);
+        }
+        self.index.pages.extend(page.index.pages);
+        self.catalog.append_feed(page.catalog);
+    }
+
     pub fn open() -> Result<Self, String> {
         let paths = AppPaths::discover();
         let report = io::migrate::migrate(&paths, |_| {});

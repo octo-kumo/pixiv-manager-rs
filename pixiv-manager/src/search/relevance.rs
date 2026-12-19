@@ -116,7 +116,13 @@ impl<'a> Relevance<'a> {
             let mut seed = HashSet::new();
             let mut works = vec![false; catalog.bookmarks];
             let mut df = 0;
-            for p in catalog.tags.get(key).into_iter().flatten().filter(eligible) {
+            for p in catalog
+                .tags
+                .get(key)
+                .into_iter()
+                .flat_map(|posts| &posts.items)
+                .filter(eligible)
+            {
                 seed.insert((p.row, p.page));
                 if !works[p.row] {
                     df += 1;
@@ -154,7 +160,7 @@ impl<'a> Relevance<'a> {
                 if df >= 2 && name != key {
                     let (mut count, mut common) = (0, 0);
                     let (mut last, mut matched) = (None, None);
-                    for p in posts.iter().filter(eligible) {
+                    for p in posts.items.iter().filter(eligible) {
                         if last.replace(p.row) != Some(p.row) {
                             count += 1;
                         }
@@ -196,7 +202,7 @@ impl<'a> Relevance<'a> {
                 if rank >= 24 && partial(key, name) == 0. {
                     continue;
                 }
-                for p in posts.iter().filter(eligible) {
+                for p in posts.items.iter().filter(eligible) {
                     let entry = matches.entry((p.row, p.page)).or_default();
                     let score = strength * p.strength();
                     let exact = name == key;

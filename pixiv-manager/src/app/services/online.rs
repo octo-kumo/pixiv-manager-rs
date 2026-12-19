@@ -60,16 +60,31 @@ pub struct Session {
     cache: Arc<std::sync::OnceLock<Arc<ImageCache>>>,
 }
 
-/// Shared with the gallery. Sample the latest fraction at frame time instead
-/// of enqueueing one UI event for each network chunk.
+/// Shared with the gallery. Sample the latest fraction instead of enqueueing
+/// one UI event for each network chunk.
 #[derive(Default, Clone)]
-pub struct Transfers(Arc<std::sync::Mutex<HashMap<u64, f32>>>);
+pub struct Transfers(Arc<std::sync::Mutex<TransferState>>);
+
+#[derive(Default)]
+struct TransferState {
+    progress: HashMap<u64, f32>,
+    queue_changed: bool,
+}
+
 impl Transfers {
     pub fn snapshot(&self) -> HashMap<u64, f32> {
-        self.0.lock().unwrap().clone()
+        self.0.lock().unwrap().progress.clone()
     }
+
+    /// The queue panel only needs a new disk snapshot after a committed edit.
+    pub fn take_queue_change(&self) -> bool {
+        std::mem::take(&mut self.0.lock().unwrap().queue_changed)
+    }
+
     fn start(&self, id: u64) -> Option<ActiveTransfer> {
-        if let std::collections::hash_map::Entry::Vacant(slot) = self.0.lock().unwrap().entry(id) {
+        if let std::collections::hash_map::Entry::Vacant(slot) =
+            self.0.lock().unwrap().progress.entry(id)
+        {
             slot.insert(0.);
             Some(ActiveTransfer {
                 transfers: self.clone(),
@@ -90,12 +105,13 @@ impl ActiveTransfer {
             .0
             .lock()
             .unwrap()
+            .progress
             .insert(self.id, fraction.clamp(0., 1.));
     }
 }
 impl Drop for ActiveTransfer {
     fn drop(&mut self) {
-        self.transfers.0.lock().unwrap().remove(&self.id);
+        self.transfers.0.lock().unwrap().progress.remove(&self.id);
     }
 }
 
@@ -514,6 +530,7 @@ impl Session {
         io::library::edit_queue(|q| {
             q.enqueue(id);
         })?;
+        transfers.0.lock().unwrap().queue_changed = true;
         self.run_queue(settings, Some(work), &Default::default(), transfers, |_| {})
             .await
     }
@@ -623,15 +640,18 @@ impl Session {
                     }
                 }
             }
-            edit_queue(|q| {
-                for &(id, ok) in &completed {
-                    if ok {
-                        q.mark_done(id)
-                    } else {
-                        q.mark_failed(id)
+            if !completed.is_empty() {
+                edit_queue(|q| {
+                    for &(id, ok) in &completed {
+                        if ok {
+                            q.mark_done(id)
+                        } else {
+                            q.mark_failed(id)
+                        }
                     }
-                }
-            })?;
+                })?;
+                transfers.0.lock().unwrap().queue_changed = true;
+            }
             if let Some(e) = issue {
                 return Err(e);
             }
@@ -779,7 +799,6 @@ impl Session {
         requests: Vec<(u64, String)>,
         retained: impl FnOnce() -> HashSet<String>,
     ) -> HashMap<u64, PathBuf> {
-        let root = AppPaths::discover().image_cache_dir();
         let cache = self.image_cache(settings, retained);
         let http = self
             .http
@@ -791,9 +810,9 @@ impl Session {
             if !url.starts_with("https://") {
                 continue;
             }
-            let path = root.join(ImageCache::cache_key(&url));
+            let (path, cached) = cache.preview_path(&url);
             paths.insert(id, path);
-            if cache.get_shared(&url).is_some() {
+            if cached {
                 continue;
             }
             if jobs.len() >= 6 {

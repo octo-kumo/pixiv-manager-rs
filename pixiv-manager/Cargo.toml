@@ -73,6 +73,9 @@ env_logger = "0.11"
 [target.'cfg(unix)'.dependencies]
 pprof = { version = "0.15", features = ["flamegraph"], optional = true }
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
 # Atomic file replacement (platform::fs) needs the Win32 rename semantics:
 # `ReplaceFileW` / `MoveFileExW`, which have no portable equivalent.
 [target.'cfg(windows)'.dependencies]

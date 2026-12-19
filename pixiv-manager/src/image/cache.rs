@@ -157,12 +157,41 @@ impl ImageCache {
     }
 
     pub fn cache_key(url: &str) -> String {
-        Sha256::digest(url.as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut key = String::with_capacity(64);
+        for byte in Sha256::digest(url.as_bytes()) {
+            key.push(HEX[(byte >> 4) as usize] as char);
+            key.push(HEX[(byte & 15) as usize] as char);
+        }
+        key
     }
 
+    /// Preview consumers open the file themselves. Check only the header
+    /// here so scrolling doesn't read every hit twice or fill the RAM LRU.
+    pub(crate) fn preview_path(&self, url: &str) -> (PathBuf, bool) {
+        use std::io::Read;
+        let key = Self::cache_key(url);
+        let path = self.disk_dir.join(&key);
+        if self.disk_dir.as_os_str().is_empty() {
+            return (path, false);
+        }
+        let mut header = [0; 12];
+        let valid = match std::fs::File::open(&path).and_then(|mut f| f.read_exact(&mut header)) {
+            Ok(()) => looks_like_image(&header),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => false,
+            Err(_) => return (path, false),
+        };
+        if valid {
+            if let Some(inventory) = self.inventory.lock().unwrap().as_mut() {
+                inventory.sizes.get(&key);
+            }
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
+        (path, valid)
+    }
+
+    #[cfg(test)]
     fn disk_path(&self, url: &str) -> PathBuf {
         self.disk_dir.join(Self::cache_key(url))
     }
@@ -193,7 +222,7 @@ impl ImageCache {
         if self.disk_dir.as_os_str().is_empty() {
             return None;
         }
-        let path = self.disk_path(url);
+        let path = self.disk_dir.join(&key);
         if path.metadata().is_ok_and(|m| m.len() <= limit as u64) {
             #[cfg(feature = "profiling")]
             let start = std::time::Instant::now();
@@ -253,6 +282,11 @@ impl ImageCache {
         let mut bytes_total = self.memory_bytes.lock().unwrap();
         if let Some(old) = memory.pop(&key) {
             *bytes_total = bytes_total.saturating_sub(old.len());
+        }
+        // A single oversized original would evict the entire cache and
+        // then immediately evict itself. Keep the other useful entries.
+        if bytes.len() > self.max_memory_bytes {
+            return;
         }
         *bytes_total += bytes.len();
         memory.put(key, bytes);
@@ -402,6 +436,35 @@ mod tests {
         let k1 = ImageCache::cache_key("https://example.com/1.jpg");
         let k2 = ImageCache::cache_key("https://example.com/1.jpg");
         assert_eq!(k1, k2);
+        assert_eq!(
+            ImageCache::cache_key("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn oversized_original_preserves_other_entries() {
+        let cache = ImageCache::new(PathBuf::new(), 10);
+        cache.insert("first", vec![1; 4]);
+        cache.insert("second", vec![2; 5]);
+        cache.insert("first", vec![3; 11]);
+        assert_eq!(cache.memory_bytes(), 5);
+        assert!(cache.get("first").is_none());
+        assert_eq!(cache.get("second").unwrap(), vec![2; 5]);
+    }
+
+    #[test]
+    fn preview_lookup_checks_disk_without_promoting_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ImageCache::new(dir.path().to_owned(), 1024);
+        let (path, hit) = cache.preview_path("preview");
+        assert!(!hit);
+        std::fs::write(&path, b"invalid file").unwrap();
+        assert!(!cache.preview_path("preview").1);
+        assert!(!path.exists());
+        std::fs::write(&path, b"GIF89a123456").unwrap();
+        assert!(cache.preview_path("preview").1);
+        assert_eq!(cache.memory_bytes(), 0);
     }
 
     #[test]

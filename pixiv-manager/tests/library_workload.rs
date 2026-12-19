@@ -81,3 +81,57 @@ fn storage_and_queries() {
         )
     }
 }
+
+#[test]
+#[ignore = "synthetic desktop search timings at three library sizes"]
+fn desktop_queries() {
+    use pixiv_manager::intelligence::{Page, PageKey};
+    for n in [1_000, 10_000, 100_000] {
+        let index = Index {
+            pages: (1..=n)
+                .map(|id| Page {
+                    key: PageKey { id, page: 0 },
+                    path: Default::default(),
+                    width: 500,
+                    height: 500,
+                    tags: vec![],
+                    embedding: vec![],
+                    identity: vec![],
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let works = (1..=n)
+            .map(|id| {
+                let mut w = mock_illust(id);
+                w.tags[0].name = format!("tag_{}", id % 1000);
+                w
+            })
+            .collect();
+        let start = Instant::now();
+        let catalog = Catalog::new(works, vec![], &index);
+        println!("{n} works, catalog {:?}", start.elapsed());
+        for expr in [
+            "#",
+            "#ca",
+            "order:date",
+            "views:>1000 pages:>2",
+            "+#tag_42",
+            "cat",
+        ] {
+            let plan = SearchPlan::compile(expr, SearchSpec::default()).unwrap();
+            let mut times = vec![];
+            for _ in 0..11 {
+                let start = Instant::now();
+                if expr.starts_with('#') {
+                    black_box(catalog.suggestions(expr, expr.len()));
+                } else {
+                    black_box(plan.execute(&catalog, &index, &Results::default(), || false));
+                }
+                times.push(start.elapsed());
+            }
+            times.sort_unstable();
+            println!("{expr} median {:?}", times[5]);
+        }
+    }
+}

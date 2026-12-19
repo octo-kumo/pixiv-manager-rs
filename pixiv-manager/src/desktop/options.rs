@@ -10,6 +10,18 @@ use manage::Action;
 use pixiv_manager::app::state::ParallaxMode;
 use pixiv_manager::app::state::{BookmarkedDisplay, MemoryPreset, Settings};
 
+// Build membership once per edit attempt, preserving gallery order and
+// skipping permanent failures even when a concurrent writer forces a retry.
+pub(super) fn queue_works(q: &mut io::library::DownloadQueue, ids: impl Iterator<Item = u64>) {
+    let mut known: HashSet<_> = q.remaining.iter().chain(&q.failed).copied().collect();
+    for id in ids {
+        if known.insert(id) {
+            q.remaining.push(id);
+            q.total += 1;
+        }
+    }
+}
+
 pub(super) const SECTIONS: &[(&str,IconName,&str)] = &[
     ("Gallery", IconName::LayoutGrid,"appearance theme density parallax mouse scroll animations motion font typography text blur tiles badges thumbnails high resolution r18 artist date counts frame rate fps"),
     ("Viewer",IconName::Eye,"preload pages navigation transformations rotate twitter tools"),
@@ -208,19 +220,14 @@ impl Desktop {
                 .background_executor()
                 .spawn(async move {
                     io::library::edit_queue(|q| match edit {
-                        QueueEdit::All => {
-                            let mut known: HashSet<_> =
-                                q.remaining.iter().chain(&q.failed).copied().collect();
-                            for d in &data.catalog.documents {
-                                if d.bookmarked
-                                    && !data.files.contains_key(&d.work.id)
-                                    && known.insert(d.work.id)
-                                {
-                                    q.remaining.push(d.work.id);
-                                    q.total += 1;
-                                }
-                            }
-                        }
+                        QueueEdit::All => queue_works(
+                            q,
+                            data.catalog
+                                .documents
+                                .iter()
+                                .filter(|d| d.bookmarked && !data.files.contains_key(&d.work.id))
+                                .map(|d| d.work.id),
+                        ),
                         QueueEdit::Up(id) => {
                             q.move_up(id);
                         }
