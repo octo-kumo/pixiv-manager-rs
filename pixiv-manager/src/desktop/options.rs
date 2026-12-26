@@ -646,6 +646,8 @@ impl Desktop {
         let line = |label, help: &str| field(label, help, cx);
         let job = |label, action| self.job_button(label, action, cx);
         let s = &self.preferences;
+        const READ_ALL: &str =
+            "Sync imports new works. Read all checks the whole list, which can take a long time.";
         let actions = || row().flex_wrap().gap_2().py_1();
         let mut body = div().flex().flex_col().flex_shrink_0().text_sm();
         let cookie = |key: &'static str| {
@@ -669,8 +671,9 @@ impl Desktop {
                     .child(job("Sign in", Action::SignIn)),
                 )
                 .child(
-                    line("Bookmarks", "Import your Pixiv bookmarks into the library.")
-                        .child(job("Sync bookmarks", Action::Sync(false))),
+                    line("Bookmarks", READ_ALL)
+                        .child(job("Sync bookmarks", Action::SyncNew(false)))
+                        .child(job("Read all bookmarks", Action::SyncAll(false))),
                 )
                 .child(group("Twitter / X"))
                 .child(
@@ -684,7 +687,11 @@ impl Desktop {
                     )
                     .child(cookie("Twitter")),
                 )
-                .child(line("Likes", "").child(job("Sync likes", Action::Sync(true))))
+                .child(
+                    line("Likes", READ_ALL)
+                        .child(job("Sync likes", Action::SyncNew(true)))
+                        .child(job("Read all likes", Action::SyncAll(true))),
+                )
                 .child(
                     line("Query IDs", "Refresh if Twitter feeds stop loading.")
                         .child(job("Update query IDs", Action::Queries)),

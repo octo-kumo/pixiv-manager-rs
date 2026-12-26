@@ -3,7 +3,7 @@ resolver = "2"
 members = ["pixivj-rs", "pixiv-manager"]
 
 [workspace.package]
-version = "0.1.9"
+version = "0.1.10"
 edition = "2021"
 
 [workspace.dependencies]

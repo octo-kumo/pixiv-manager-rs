@@ -39,7 +39,11 @@ pub(super) enum Action {
     Resume,
     Queries,
     CheckBilibili,
-    Sync(bool),
+    /// Read the complete Pixiv (false) or Twitter (true) list.
+    SyncAll(bool),
+    /// Import new works from one of them.
+    SyncNew(bool),
+    /// Import new works from both, then download.
     SyncLatest,
     Reindex(u64),
     SignIn,
@@ -54,6 +58,13 @@ pub(super) enum Action {
     Unload,
     Install(Pack),
     Remove(Pack),
+}
+impl Management {
+    fn cancelling(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
+    }
 }
 impl BookmarkSync {
     /// Record how the sync ended, unless the job was started from Settings.
@@ -210,7 +221,9 @@ impl Desktop {
             Action::Optimize => "Optimizing verified collections…",
             Action::Recover => "Restoring verified generations…",
             Action::Resume => "Resuming downloads…",
-            Action::Sync(_) | Action::SyncLatest => "Synchronizing bookmarks…",
+            Action::SyncAll(_) | Action::SyncNew(_) | Action::SyncLatest => {
+                "Synchronizing bookmarks…"
+            }
             Action::CheckBilibili => "Checking Bilibili session…",
             Action::Queries => "Refreshing Twitter query IDs…",
             Action::Reindex(_) => "Reindexing artwork…",
@@ -267,7 +280,19 @@ impl Desktop {
                                 format!("Verified {count} generations · removed {saved} bytes of obsolete blocks");
                             if repaired {summary.push_str(" · Reset malformed settings. Private backup saved beside config.toml.")}
                         }
-                        Action::Sync(likes) => {
+                        Action::SyncNew(likes) => {
+                            let (count, problem) = feeds::runtime().block_on(async {
+                                let mut worker =
+                                    client.lock().await.worker(&settings, !likes).await?;
+                                worker.sync_latest(&settings, likes, &cancel, progress).await
+                            })?;
+                            summary = format!("Imported {count} bookmarks");
+                            if let Some(problem) = problem {
+                                summary.push_str(" · ");
+                                summary.push_str(&problem);
+                            }
+                        }
+                        Action::SyncAll(likes) => {
                             let count = feeds::runtime().block_on(async {
                                 let mut worker=client.lock().await.worker(&settings,!likes).await?;
                                 worker.sync(&settings, likes, &cancel, progress)
@@ -289,8 +314,9 @@ impl Desktop {
                                     worker.sync_latest(&settings, likes, &cancel, &progress).await
                                 });
                                 match result {
-                                    Ok(n) => {
+                                    Ok((n, problem)) => {
                                         count += n;
+                                        problems.extend(problem);
                                         synced[likes as usize] = true;
                                     }
                                     Err(e) => problems.push(e),
@@ -303,6 +329,8 @@ impl Desktop {
                                 1 => "1 new bookmark".into(),
                                 n => format!("{n} new bookmarks"),
                             };
+                            // A request cut off by Cancel is not a problem.
+                            problems.retain(|_| !cancel.load(Ordering::Relaxed));
                             for problem in problems {
                                 summary.push_str(" · ");
                                 summary.push_str(&problem);
@@ -489,7 +517,8 @@ impl Desktop {
                             | Action::Fetch
                             | Action::ClearPreviews
                             | Action::Reindex(_)
-                            | Action::Sync(_)
+                            | Action::SyncAll(_)
+                            | Action::SyncNew(_)
                             | Action::SyncLatest
                             | Action::Resume
                             | Action::Recover
@@ -656,9 +685,11 @@ impl Desktop {
         let button = if sync.running {
             Button::new("cancel-sync")
                 .label("Cancel")
-                .on_click(cx.listener(|d, _, _, _| {
+                .disabled(self.manager.cancelling())
+                .on_click(cx.listener(|d, _, _, cx| {
                     if let Some(cancel) = &d.manager.cancel {
-                        cancel.store(true, Ordering::Relaxed)
+                        cancel.store(true, Ordering::Relaxed);
+                        cx.notify()
                     }
                 }))
         } else {
@@ -682,6 +713,9 @@ impl Desktop {
 
     pub(super) fn job_status(&self) -> String {
         let busy = self.manager.cancel.is_some();
+        if self.manager.cancelling() {
+            return "Cancelling…".into();
+        }
         let mut status = self.manager.status.clone();
         if busy {
             if let Some(p) = &*self.manager.progress.lock().unwrap() {

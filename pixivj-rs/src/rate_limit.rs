@@ -46,6 +46,10 @@ const BACKOFF_PADDING: Duration = Duration::from_secs(2);
 pub fn is_rate_limit(e: &crate::error::PixivError) -> bool {
     match e {
         crate::error::PixivError::HttpStatus(429, _) => true,
+        // The app API also reports its limit as a 403 with this message.
+        crate::error::PixivError::HttpStatus(403, body) => {
+            body.to_ascii_lowercase().contains("rate limit")
+        }
         crate::error::PixivError::Api(api) => api.is_rate_limit(),
         _ => false,
     }
@@ -472,5 +476,14 @@ mod tests {
             .to_string();
         assert_eq!(parse_retry_after(&past), Some(Duration::ZERO));
         assert!(parse_retry_after("garbage").is_none());
+    }
+
+    #[test]
+    fn a_403_counts_only_when_it_names_the_limit() {
+        use crate::error::PixivError::HttpStatus;
+        let limit = r#"{"error":{"user_message":"","message":"Rate Limit"}}"#;
+        assert!(is_rate_limit(&HttpStatus(403, limit.into())));
+        assert!(is_rate_limit(&HttpStatus(429, String::new())));
+        assert!(!is_rate_limit(&HttpStatus(403, "Forbidden".into())));
     }
 }

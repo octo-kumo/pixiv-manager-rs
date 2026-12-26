@@ -136,6 +136,52 @@ enum Walk {
 const HEAD_MATCHES: usize = 3;
 const HEAD_SIZE: usize = 20;
 
+/// Pause between pages. Both sites lock out clients that page through a long
+/// list at full speed. Twitter allows about 500 pages of likes in 15 minutes.
+fn page_interval(likes: bool) -> std::time::Duration {
+    std::time::Duration::from_millis(match likes {
+        _ if cfg!(test) => 0,
+        true => 2000,
+        false => 1000,
+    })
+}
+
+/// Resolves soon after `cancel` is set.
+async fn cancelled(cancel: &std::sync::atomic::AtomicBool) {
+    while !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+fn pixiv_error(e: pixivj_rs::error::PixivError) -> String {
+    use pixivj_rs::error::PixivError;
+    log::warn!("Pixiv request failed: {e}");
+    match e {
+        e if pixivj_rs::rate_limit::is_rate_limit(&e) => {
+            "Pixiv is limiting requests. Wait a few minutes, then try again".into()
+        }
+        PixivError::Auth(_) => "Pixiv rejected the saved sign-in. Sign in again".into(),
+        PixivError::Http(_) => "Could not reach Pixiv. Check your connection".into(),
+        PixivError::HttpStatus(status, _) => format!("Pixiv request failed (HTTP {status})"),
+        _ => "Pixiv request failed".into(),
+    }
+}
+
+fn twitter_error(e: twitter::TwitterError) -> String {
+    use twitter::TwitterError;
+    log::warn!("Twitter request failed: {e}");
+    match e {
+        TwitterError::RateLimited(_) => {
+            "Twitter is limiting requests. Wait 15 minutes, then try again"
+        }
+        TwitterError::Auth(_) => {
+            "Twitter refused the session. Check your account in a browser, then export fresh cookies"
+        }
+        _ => "Twitter request failed. Check the cookie file and GraphQL query IDs",
+    }
+    .into()
+}
+
 fn bookmark_feed(likes: bool) -> Feed {
     if likes {
         Feed::Likes
@@ -163,7 +209,7 @@ async fn latest_bookmarks(
     cancel: &std::sync::atomic::AtomicBool,
     progress: impl Fn(crate::intelligence::Progress),
     mut fetch: impl AsyncFnMut(Option<String>) -> Result<BookmarkPage, String>,
-) -> Result<usize, String> {
+) -> Result<(usize, Option<String>), String> {
     let path = paths.bookmarks_file();
     // A missing or damaged head only costs a full walk.
     let mut head: HashSet<u64> = std::fs::read(bookmark_head(paths, likes))
@@ -175,32 +221,43 @@ async fn latest_bookmarks(
         let library = io::library::BookmarkLibrary::try_load(&path)?;
         head.retain(|&id| library.contains(id));
     }
-    if head.is_empty() {
-        return walk_pages(paths, likes, Walk::Full, cancel, progress, fetch)
+    // Libraries from earlier versions have no head. Do not read their whole
+    // history again to create one.
+    let skim = head.is_empty();
+    if skim && saved_cursor(&path, likes)?.is_none() {
+        return walk_pages(paths, likes, Walk::Full, true, cancel, progress, fetch)
             .await
-            .map(|(count, _)| count);
+            .map(|(count, _)| (count, None));
     }
     let (count, finished) = walk_pages(
         paths,
         likes,
         Walk::Until(head),
+        skim,
         cancel,
         &progress,
         &mut fetch,
     )
     .await?;
     if !finished || saved_cursor(&path, likes)?.is_none() {
-        return Ok(count);
+        return Ok((count, None));
     }
-    let (older, _) = walk_pages(paths, likes, Walk::Resume, cancel, progress, fetch).await?;
-    Ok(count + older)
+    // The new bookmarks above are saved even if this part fails.
+    Ok(
+        match walk_pages(paths, likes, Walk::Resume, true, cancel, progress, fetch).await {
+            Ok((older, _)) => (count + older, None),
+            Err(e) => (count, Some(e)),
+        },
+    )
 }
 
-/// Returns the number of new works and whether the walk reached its end.
+/// Returns the number of new works and whether the walk reached its end. With
+/// `skim`, a page of works that are all in the library also ends it.
 async fn walk_pages(
     paths: &AppPaths,
     likes: bool,
     mode: Walk,
+    skim: bool,
     cancel: &std::sync::atomic::AtomicBool,
     progress: impl Fn(crate::intelligence::Progress),
     mut fetch: impl AsyncFnMut(Option<String>) -> Result<BookmarkPage, String>,
@@ -222,11 +279,21 @@ async fn walk_pages(
     let mut count = 0;
     let mut empty = 0;
     let mut matches = 0;
+    let mut checked = 0;
     while !cancel.load(std::sync::atomic::Ordering::Relaxed) {
         if !seen.insert(cursor.clone()) {
             return Err("Pagination loop. Sync paused".into());
         }
-        let (mut page, next) = fetch(cursor.clone()).await?;
+        if seen.len() > 1 {
+            tokio::select! {
+                _ = tokio::time::sleep(page_interval(likes)) => {}
+                _ = cancelled(cancel) => break,
+            }
+        }
+        let (mut page, next) = match fetch(cursor.clone()).await {
+            Err(_) if cancel.load(std::sync::atomic::Ordering::Relaxed) => break,
+            page => page?,
+        };
         // Twitter keeps offering a bottom cursor past the last like. Pages
         // of text-only likes are empty too, so allow a short run of them.
         empty = if page.is_empty() { empty + 1 } else { 0 };
@@ -239,15 +306,23 @@ async fn walk_pages(
         let mut caught_up = false;
         if let Walk::Until(head) = &mode {
             matches += page.iter().filter(|work| head.contains(&work.id)).count();
-            caught_up = matches >= HEAD_MATCHES.min(head.len());
+            caught_up = !head.is_empty() && matches >= HEAD_MATCHES.min(head.len());
         }
+        checked += page.len();
+        let familiar = skim && library.all_known(&page);
+        caught_up |= familiar;
+        // A full walk that ends early leaves nothing to resume. An unfinished
+        // import keeps its place, in case older works are still missing.
+        let resume = next
+            .clone()
+            .filter(|_| !(familiar && matches!(mode, Walk::Full)));
         let apply = |library: &mut BookmarkLibrary| {
             let added = library.reconcile(&walk, page.clone());
             if next.is_none() || !matches!(mode, Walk::Until(_)) {
                 if likes {
-                    library.twitter_cursor = next.clone()
+                    library.twitter_cursor = resume.clone()
                 } else {
-                    library.cursor = next.clone()
+                    library.cursor = resume.clone()
                 }
             }
             if next.is_none() {
@@ -272,8 +347,8 @@ async fn walk_pages(
             _ => {}
         }
         progress(crate::intelligence::Progress {
-            stage: bookmark_feed(likes).title().into(),
-            done: count as u64,
+            stage: format!("{} · {count} new · checked", bookmark_feed(likes).title()),
+            done: checked as u64,
             total: 0,
         });
         if finished {
@@ -443,7 +518,7 @@ impl Session {
                 Feed::Artist(id) => client.user_tweets(media::native_id(*id), cursor).await,
                 _ => client.likes(cursor).await,
             }
-            .map_err(|_| "Twitter request failed. Check the cookie file and GraphQL query IDs")?;
+            .map_err(twitter_error)?;
             return Ok((page.items, page.next_cursor));
         }
         if matches!(feed, Feed::BilibiliUsers) {
@@ -500,7 +575,7 @@ impl Session {
             return Ok((page.items, page.next_cursor));
         }
         let api = self.pixiv().await?;
-        let error = |_| "Pixiv request failed. Check your connection and sign-in".to_string();
+        let error = pixiv_error;
         let page = if let Some(url) = cursor {
             api.fetch_by_next_url::<SearchedIllusts>(url)
                 .await
@@ -586,7 +661,8 @@ impl Session {
     }
 
     /// Checkpoint the provider cursor with the corresponding page. An
-    /// interrupted refresh never discards the existing local collection.
+    /// interrupted refresh never discards the existing local collection. Reads
+    /// the complete list, which can take many minutes.
     pub async fn sync(
         &mut self,
         settings: &Settings,
@@ -606,83 +682,43 @@ impl Session {
 
     /// Import what was bookmarked since the last sync, then continue an
     /// interrupted import if there is one. Unlike [`Self::sync`], this does
-    /// not re-read a complete collection.
+    /// not re-read a complete collection. Returns the number of new works and
+    /// why the interrupted import could not continue.
     pub async fn sync_latest(
         &mut self,
         settings: &Settings,
         likes: bool,
         cancel: &std::sync::atomic::AtomicBool,
         progress: impl Fn(crate::intelligence::Progress),
-    ) -> Result<usize, String> {
+    ) -> Result<(usize, Option<String>), String> {
         let paths = AppPaths::discover();
-        let feed = bookmark_feed(likes);
+        let session = self.feed_worker(settings, &bookmark_feed(likes)).await?;
         latest_bookmarks(&paths, likes, cancel, progress, async |cursor| {
-            self.page(settings, &feed, cursor.as_deref()).await
+            session.bookmark_page(settings, likes, cursor, cancel).await
         })
         .await
     }
 
-    /// Libraries from before bookmark ordering appended later bookmarks.
-    /// Walk each signed-in provider's list from the top once, in the
-    /// background, so "Recently bookmarked" needs no action from the user.
-    /// Providers without credentials are retried on a later launch. Returns
-    /// whether the library changed.
-    pub async fn repair_bookmark_order(
-        &mut self,
+    /// One page of bookmarks, or an error soon after `cancel` is set. An
+    /// abandoned request still finishes on its own: dropping it during a token
+    /// refresh would lose the rotated token and sign the user out.
+    async fn bookmark_page(
+        &self,
         settings: &Settings,
+        likes: bool,
+        cursor: Option<String>,
         cancel: &std::sync::atomic::AtomicBool,
-    ) -> Result<bool, String> {
-        let paths = AppPaths::discover();
-        let marker = paths.bookmark_order_file();
-        let mut done: Vec<String> = match std::fs::read_to_string(&marker) {
-            Ok(text) => text.lines().map(str::to_owned).collect(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
-            Err(e) => return Err(e.to_string()),
-        };
-        let pending: Vec<_> = [
-            ("pixiv", false, media::is_pixiv as fn(u64) -> bool),
-            ("twitter", true, media::is_twitter),
-        ]
-        .into_iter()
-        .filter(|(name, ..)| !done.iter().any(|d| d == name))
-        .collect();
-        if pending.is_empty() {
-            return Ok(false);
+    ) -> Result<BookmarkPage, String> {
+        let (mut session, settings) = (self.clone(), settings.clone());
+        let request = tokio::spawn(async move {
+            session
+                .page(&settings, &bookmark_feed(likes), cursor.as_deref())
+                .await
+        });
+        tokio::select! {
+            page = request => page.map_err(|e| e.to_string())?,
+            _ = cancelled(cancel) => Err("Sync cancelled".into()),
         }
-        let library = io::library::BookmarkLibrary::try_load(&paths.bookmarks_file())?;
-        let mut changed = false;
-        for (name, likes, owns) in pending {
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                break;
-            }
-            if library.illusts.iter().any(|w| owns(w.id)) {
-                let signed_in = if likes {
-                    self.twitter(settings).is_ok()
-                } else {
-                    io::config::try_load_config()?.is_some_and(|c| c.refresh_token.is_some())
-                };
-                if !signed_in {
-                    continue;
-                }
-                match self
-                    .walk_bookmarks(settings, likes, Walk::Full, cancel, |_| {})
-                    .await
-                {
-                    Ok((_, true)) => changed = true,
-                    Ok((count, false)) => {
-                        changed |= count > 0;
-                        continue;
-                    }
-                    Err(e) => {
-                        log::warn!("Bookmark order repair ({name}) paused: {e}");
-                        continue;
-                    }
-                }
-            }
-            done.push(name.to_owned());
-            io::write_atomic(&marker, done.join("\n").as_bytes()).map_err(|e| e.to_string())?;
-        }
-        Ok(changed)
     }
 
     async fn walk_bookmarks(
@@ -693,14 +729,15 @@ impl Session {
         cancel: &std::sync::atomic::AtomicBool,
         progress: impl Fn(crate::intelligence::Progress),
     ) -> Result<(usize, bool), String> {
-        let feed = bookmark_feed(likes);
+        let session = self.feed_worker(settings, &bookmark_feed(likes)).await?;
         walk_pages(
             &AppPaths::discover(),
             likes,
             mode,
+            false,
             cancel,
             progress,
-            async |cursor| self.page(settings, &feed, cursor.as_deref()).await,
+            async |cursor| session.bookmark_page(settings, likes, cursor, cancel).await,
         )
         .await
     }
@@ -786,6 +823,7 @@ impl Session {
         use std::sync::atomic::Ordering;
         let paths = AppPaths::discover();
         let progress = Arc::new(progress);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut seeds: HashMap<_, _> = if single.is_some() {
             HashMap::new()
         } else {
@@ -826,10 +864,20 @@ impl Session {
                     }
                 };
                 let report = progress.clone();
+                let stop = stop.clone();
                 let done = queue.done() as u64;
                 let total = queue.total as u64;
                 tasks.spawn(async move {
-                    while let Some(event) = task.next().await {
+                    // Resolving may rotate the Pixiv token, so let it finish.
+                    // After that, a transfer can stop at any point.
+                    let mut resolved = false;
+                    loop {
+                        let event = tokio::select! {
+                            event = task.next() => event,
+                            _ = cancelled(&stop), if resolved => None,
+                        };
+                        let Some(event) = event else { break };
+                        resolved = true;
                         match event {
                             Transfer::DownloadProgress(id, fraction, speed) => {
                                 active.update(fraction);
@@ -860,7 +908,16 @@ impl Session {
                 return issue.map_or(Ok(()), Err);
             }
             let mut completed = vec![];
-            while let Some(result) = tasks.join_next().await {
+            loop {
+                let result = tokio::select! {
+                    result = tasks.join_next() => result,
+                    // Unfinished transfers stay queued. Finished ones count.
+                    _ = cancelled(cancel), if !stop.load(Ordering::Relaxed) => {
+                        stop.store(true, Ordering::Relaxed);
+                        continue;
+                    }
+                };
+                let Some(result) = result else { break };
                 let (id, result) = result.map_err(|_| "Download worker stopped")?;
                 match result {
                     Ok(()) => completed.push((id, true)),
@@ -887,6 +944,9 @@ impl Session {
                     }
                 })?;
                 transfers.0.lock().unwrap().queue_changed = true;
+            }
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
             }
             if let Some(e) = issue {
                 return Err(e);
@@ -1235,14 +1295,18 @@ mod tests {
     impl Provider {
         fn page(&self, cursor: Option<String>) -> Result<BookmarkPage, String> {
             self.requests.set(self.requests.get() + 1);
-            let start = cursor.map_or(0, |c| c.parse().unwrap());
+            // Like the real cursors, this stays put when newer works arrive.
+            let start = cursor.map_or(0, |c| {
+                let last: u64 = c.parse().unwrap();
+                self.works.iter().position(|&id| id == last).unwrap() + 1
+            });
             let page = self.works[start.min(self.works.len())..]
                 .iter()
                 .take(10)
                 .copied()
                 .map(crate::test_util::mock_illust)
                 .collect();
-            let next = (start + 10 < self.works.len()).then(|| (start + 10).to_string());
+            let next = (start + 10 < self.works.len()).then(|| self.works[start + 9].to_string());
             Ok((page, next))
         }
     }
@@ -1274,8 +1338,8 @@ mod tests {
             },
         )
         .await;
-        assert_eq!(count, Ok(30));
-        assert_eq!(library().cursor.as_deref(), Some("30"));
+        assert_eq!(count, Ok((30, None)));
+        assert_eq!(library().cursor.as_deref(), Some("71"));
 
         // New bookmarks appear on the site, and one familiar work moves up.
         // The next sync imports them and continues with the older works.
@@ -1287,7 +1351,7 @@ mod tests {
         let sync = async || {
             latest_bookmarks(&paths, false, &cancel, |_| {}, async |c| provider.page(c)).await
         };
-        assert_eq!(sync().await, Ok(82));
+        assert_eq!(sync().await, Ok((82, None)));
         assert!(library().cursor.is_none());
         assert_eq!(ids(), provider.works);
 
@@ -1296,7 +1360,7 @@ mod tests {
         let sync = async || {
             latest_bookmarks(&paths, false, &cancel, |_| {}, async |c| provider.page(c)).await
         };
-        assert_eq!(sync().await, Ok(0));
+        assert_eq!(sync().await, Ok((0, None)));
         assert_eq!(provider.requests.get(), 1);
 
         // Works bookmarked in the app do not hide older ones from the site.
@@ -1312,13 +1376,13 @@ mod tests {
         let sync = async || {
             latest_bookmarks(&paths, false, &cancel, |_| {}, async |c| provider.page(c)).await
         };
-        assert_eq!(sync().await, Ok(1));
+        assert_eq!(sync().await, Ok((1, None)));
         assert_eq!(ids(), provider.works);
 
         // A reset library is imported again in full.
         std::fs::remove_dir_all(paths.bookmarks_file().with_extension("store")).unwrap();
         let _ = std::fs::remove_file(paths.bookmarks_file());
-        assert_eq!(sync().await, Ok(provider.works.len()));
+        assert_eq!(sync().await, Ok((provider.works.len(), None)));
         assert_eq!(ids(), provider.works);
     }
 
@@ -1347,13 +1411,109 @@ mod tests {
             },
         )
         .await;
-        assert_eq!(first, Ok(10));
+        assert_eq!(first, Ok((10, None)));
         cancel.store(false, Ordering::Relaxed);
         let rest =
             latest_bookmarks(&paths, true, &cancel, |_| {}, async |c| provider.page(c)).await;
-        assert_eq!(rest, Ok(30));
+        assert_eq!(rest, Ok((30, None)));
         let library = io::library::BookmarkLibrary::try_load(&paths.bookmarks_file()).unwrap();
         let ids: Vec<_> = library.illusts.iter().map(|w| w.id).collect();
         assert_eq!(ids, provider.works);
+    }
+
+    /// A library from before heads were recorded, and its provider list.
+    fn legacy(paths: &AppPaths, cursor: Option<&str>) -> Provider {
+        let works: Vec<u64> = (1..=2000).rev().collect();
+        let mut library = io::library::BookmarkLibrary::try_load(&paths.bookmarks_file()).unwrap();
+        library.merge(
+            works[5..]
+                .iter()
+                .copied()
+                .map(crate::test_util::mock_illust)
+                .collect(),
+        );
+        library.cursor = cursor.map(str::to_owned);
+        library.save_atomic(&paths.bookmarks_file()).unwrap();
+        Provider {
+            works,
+            requests: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_does_not_read_a_known_history_again() {
+        for cursor in [None, Some("400")] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = AppPaths::rooted(dir.path().to_owned());
+            let provider = legacy(&paths, cursor);
+            let cancel = Default::default();
+            let sync = async || {
+                provider.requests.set(0);
+                let result =
+                    latest_bookmarks(&paths, false, &cancel, |_| {}, async |c| provider.page(c))
+                        .await;
+                (result, provider.requests.get())
+            };
+            // One page with new works, then one without. A leftover cursor
+            // costs one more page each time.
+            let (result, requests) = sync().await;
+            assert_eq!(result, Ok((5, None)));
+            assert_eq!(requests, if cursor.is_some() { 3 } else { 2 });
+            let library = io::library::BookmarkLibrary::try_load(&paths.bookmarks_file()).unwrap();
+            assert_eq!(library.cursor.as_deref(), cursor.map(|_| "390"));
+            let ids: Vec<_> = library.illusts.iter().map(|w| w.id).collect();
+            assert_eq!(ids, provider.works);
+            let (result, requests) = sync().await;
+            assert_eq!(result, Ok((0, None)));
+            assert_eq!(requests, if cursor.is_some() { 2 } else { 1 });
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_older_import_keeps_the_new_bookmarks() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::rooted(dir.path().to_owned());
+        let provider = legacy(&paths, Some("400"));
+        let result = latest_bookmarks(
+            &paths,
+            false,
+            &Default::default(),
+            |_| {},
+            async |c| match c.as_deref() {
+                Some("400") => Err("limited".into()),
+                _ => provider.page(c),
+            },
+        )
+        .await;
+        assert_eq!(result, Ok((5, Some("limited".into()))));
+    }
+
+    #[tokio::test]
+    async fn cancel_interrupts_a_stalled_page() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::rooted(dir.path().to_owned());
+        let cancel = AtomicBool::new(false);
+        let sync = latest_bookmarks(
+            &paths,
+            true,
+            &cancel,
+            |_| {},
+            async |_| {
+                tokio::select! {
+                    page = std::future::pending() => page,
+                    _ = cancelled(&cancel) => Err("Sync cancelled".into()),
+                }
+            },
+        );
+        let stop = async {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            cancel.store(true, Ordering::Relaxed);
+        };
+        let limit = std::time::Duration::from_secs(1);
+        let (result, ()) = tokio::time::timeout(limit, async { tokio::join!(sync, stop) })
+            .await
+            .unwrap();
+        assert_eq!(result, Ok((0, None)));
     }
 }

@@ -123,11 +123,6 @@ impl AppPaths {
         self.library_dir().join("bookmarks.json")
     }
 
-    /// Providers whose bookmarks were once re-read to restore bookmark order.
-    pub fn bookmark_order_file(&self) -> PathBuf {
-        self.library_dir().join("bookmark_order.txt")
-    }
-
     /// The newest bookmarks of one provider when its last sync began.
     pub fn bookmark_head_file(&self, provider: &str) -> PathBuf {
         self.library_dir()

@@ -6071,7 +6071,7 @@ dependencies = [
 
 [[package]]
 name = "pixiv-manager"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "arboard",
  "assert_cmd",
@@ -6123,7 +6123,7 @@ dependencies = [
 
 [[package]]
 name = "pixivj-rs"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "async-trait",
  "chrono",

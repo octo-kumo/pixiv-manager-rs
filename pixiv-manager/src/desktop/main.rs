@@ -183,7 +183,6 @@ impl Desktop {
                             if !this.local_inventory().inventoried {
                                 this.publish_local(Arc::new(library), cx);
                             }
-                            this.repair_bookmark_order(cx);
                             return;
                         };
                         this.editor.searches = searches;
@@ -269,34 +268,6 @@ impl Desktop {
             .as_ref()
             .or(self.incoming.as_ref())
             .unwrap_or(&self.library)
-    }
-    /// Re-read provider bookmark lists once so libraries saved by earlier
-    /// versions sort by bookmark order. Silent; failures retry next launch.
-    fn repair_bookmark_order(&mut self, cx: &mut Context<Self>) {
-        let settings = (*self.preferences).clone();
-        let client = self.browser.client.clone();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let changed = feeds::runtime().block_on(async {
-                        let mut worker = client.lock().await.worker(&settings, false).await?;
-                        worker
-                            .repair_bookmark_order(&settings, &AtomicBool::new(false))
-                            .await
-                    })?;
-                    changed.then(Library::reload).transpose()
-                })
-                .await;
-            match result {
-                Ok(Some(data)) => {
-                    let _ = this.update(cx, |this, cx| this.publish_local(Arc::new(data), cx));
-                }
-                Ok(None) => {}
-                Err(e) => log::warn!("Bookmark order repair failed: {e}"),
-            }
-        })
-        .detach();
     }
     fn publish_local(&mut self, data: Arc<Library>, cx: &mut Context<Self>) {
         self.discard_feeds();

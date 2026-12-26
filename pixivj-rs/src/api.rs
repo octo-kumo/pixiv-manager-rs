@@ -4,6 +4,9 @@ use crate::model::*;
 use crate::rate_limit::RateLimiter;
 use std::sync::Arc;
 
+/// A stalled API request fails instead of blocking its caller forever.
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 const API_BASE_URL: &str = "https://app-api.pixiv.net";
 const USER_AGENT: &str = "PixivAndroidApp/5.0.234 (Android 9.0; Pixel 3)";
 
@@ -93,6 +96,19 @@ impl PixivApiClient {
         self
     }
 
+    /// [`check_success`], also backing off for a limit reported without a 429.
+    async fn check(&self, resp: reqwest::Response) -> Result<reqwest::Response, PixivError> {
+        let reported = resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS;
+        let retry_after = crate::rate_limit::retry_after_header(&resp);
+        let result = check_success(resp).await;
+        if let Err(e) = &result {
+            if !reported && crate::rate_limit::is_rate_limit(e) {
+                self.rate_limiter.on_request_done(true, retry_after);
+            }
+        }
+        result
+    }
+
     async fn get(
         &self,
         path: &str,
@@ -109,6 +125,7 @@ impl PixivApiClient {
         let mut req = self
             .http
             .get(&url)
+            .timeout(REQUEST_TIMEOUT)
             .header("User-Agent", &self.user_agent)
             .header("Authorization", format!("Bearer {}", token))
             .header("App-OS", "android")
@@ -142,7 +159,7 @@ impl PixivApiClient {
                 return Err(e.into());
             }
         };
-        check_success(resp).await
+        self.check(resp).await
     }
 
     async fn post(
@@ -407,18 +424,29 @@ impl PixivApiClient {
                 "refusing to fetch next_url from non-pixiv.net host: {next_url}"
             )));
         }
+        // Later pages are most of a long walk, so they obey the same limit.
+        let _gate = self.rate_limiter.wait_if_limited().await;
         let token = self.token_provider.get_token().await?;
         #[cfg(feature = "profiling")]
         let start = std::time::Instant::now();
         let resp = self
             .http
             .get(next_url)
+            .timeout(REQUEST_TIMEOUT)
             .header("User-Agent", &self.user_agent)
             .header("Authorization", format!("Bearer {}", token))
             .header("App-OS", "android")
             .header("Accept-Language", "en-us")
             .send()
-            .await?;
+            .await
+            .map_err(|e| {
+                self.rate_limiter.on_request_done(false, None);
+                e
+            })?;
+        self.rate_limiter.on_request_done(
+            resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS,
+            crate::rate_limit::retry_after_header(&resp),
+        );
         #[cfg(feature = "profiling")]
         crate::tracing::record_http(
             "GET",
@@ -427,7 +455,7 @@ impl PixivApiClient {
             start.elapsed(),
             resp.content_length().unwrap_or(0) as usize,
         );
-        send_expect_json(resp).await
+        send_expect_json(self.check(resp).await?).await
     }
 }
 

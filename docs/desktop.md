@@ -41,8 +41,15 @@ likes, then downloads every bookmark that lacks originals in the artwork
 folder, including works with only some of their pages. If one provider is
 signed out or offline, the other still syncs. A sync reads each list from the
 top and stops where the previous one began, then continues an interrupted
-import. It never removes works that you unbookmarked on the site. The sync
-buttons in Settings → Accounts read the complete list again.
+import. If no previous sync was recorded, it stops at the first page whose
+works are all in the library. It never removes works that you unbookmarked on
+the site.
+
+**Read all bookmarks** and **Read all likes** in Settings → Accounts check the
+complete list. Use them if older works are missing. To avoid a lockout, they
+read one page per second from Pixiv and one every two seconds from Twitter, so
+a list of 16,000 likes takes about half an hour or more. If a site limits
+requests, the sync stops and the next one continues from the same page.
 
 ### Searching bookmarks
 
@@ -174,10 +181,9 @@ timestamps. A sync therefore arranges each provider's works in that
 provider's order, and works bookmarked in the app go first. A work
 bookmarked on the site goes directly after the newer work that the provider
 lists before it, or first if there is none. Its place among other providers'
-works is approximate. Libraries saved by earlier versions are reordered
-automatically: once, in the background, the desktop re-reads the bookmark
-list of each signed-in provider. If a provider is signed out or offline,
-the app tries again at a later launch.
+works is approximate. Libraries saved by earlier versions can be out of order.
+**Read all** in Settings → Accounts reorders them, unless it is continuing an
+interrupted import. In that case, run it again afterwards.
 Filters and explicit sorts edit the same expressions you type.
 For example, enter `views:>1000 is:downloaded order:bookmarks`. The editor
 underlines keywords, comparisons, values, sorts and errors in different
