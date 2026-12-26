@@ -1,8 +1,7 @@
 name: CI
 
-# Pull requests run the tests. Pushes to master also build the release
-# binaries, which keeps the build cache warm: a tag run can only restore caches
-# saved by master. Only a version tag on a master commit publishes a release.
+# Pull requests and pushes to master run the tests. Only a version tag on a
+# master commit builds the release binaries, and it always publishes them.
 on:
   push:
     branches: [master]
@@ -56,7 +55,7 @@ jobs:
 
   build:
     needs: format
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     strategy:
       fail-fast: false
       matrix:
@@ -96,7 +95,6 @@ jobs:
           ./scripts/check-windows-runtime.ps1 $gui $cli
           Compress-Archive -Path $gui, $cli, README.md -DestinationPath "$env:NAME.zip"
       - uses: actions/upload-artifact@v4
-        if: startsWith(github.ref, 'refs/tags/')
         with:
           name: ${{ matrix.platform }}
           path: ${{ env.NAME }}.${{ runner.os == 'Windows' && 'zip' || 'tar.gz' }}

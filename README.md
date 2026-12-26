@@ -24,8 +24,8 @@ version to edit the same profile once imported.
 
 The target platforms are Linux and Windows x86-64. macOS on Apple Silicon
 is experimental and has to be built from source. CI runs the full suite on
-Linux. Pushes to `master` also build the Linux and Windows release binaries,
-but no tests run on Windows.
+Linux. Only version tags build the Linux and Windows release binaries, and no
+tests run on Windows.
 The [validation notes](docs/desktop.md#verification) describe what has been
 tested locally.
 

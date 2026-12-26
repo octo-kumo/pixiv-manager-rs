@@ -36,8 +36,8 @@ platform-independent.
 
 ## Commands
 
-`.github/workflows/ci.yml` runs the checks, builds the release binaries on
-`master` and publishes a release for a `v*` tag on `master`. The self-updater
+`.github/workflows/ci.yml` runs the checks. Only a `v*` tag on `master` builds
+the release binaries and publishes them. The self-updater
 (`src/update.rs`) depends on the archive names and layouts it produces.
 
 ```bash
