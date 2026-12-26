@@ -20,6 +20,7 @@ mod preferences;
 #[cfg(test)]
 mod tests;
 mod transforms;
+mod update;
 mod viewer;
 use gpui_kit::{
     assets::IconName,
@@ -43,7 +44,7 @@ use pixiv_manager::{
 use std::{
     collections::{BTreeMap, HashSet},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
 };
@@ -92,6 +93,7 @@ struct Desktop {
     gallery: gallery::Gallery,
     editor: editor::Editor,
     pixiv: pixiv::Form,
+    updates: update::Updates,
 }
 impl Desktop {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -181,6 +183,7 @@ impl Desktop {
                             if !this.local_inventory().inventoried {
                                 this.publish_local(Arc::new(library), cx);
                             }
+                            this.repair_bookmark_order(cx);
                             return;
                         };
                         this.editor.searches = searches;
@@ -188,6 +191,7 @@ impl Desktop {
                         this.preferences = Arc::new(library.settings.clone());
                         this.sync_options(window, cx);
                         this.apply_theme(window, cx);
+                        this.watch_updates(cx);
                         if this.browser.feed.is_some() {
                             this.publish_local(Arc::new(library), cx);
                         } else {
@@ -256,6 +260,7 @@ impl Desktop {
             gallery: Default::default(),
             editor: Default::default(),
             pixiv: pixiv::Form::new(window, cx),
+            updates: Default::default(),
         }
     }
     fn local_inventory(&self) -> &Arc<Library> {
@@ -264,6 +269,34 @@ impl Desktop {
             .as_ref()
             .or(self.incoming.as_ref())
             .unwrap_or(&self.library)
+    }
+    /// Re-read provider bookmark lists once so libraries saved by earlier
+    /// versions sort by bookmark order. Silent; failures retry next launch.
+    fn repair_bookmark_order(&mut self, cx: &mut Context<Self>) {
+        let settings = (*self.preferences).clone();
+        let client = self.browser.client.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let changed = feeds::runtime().block_on(async {
+                        let mut worker = client.lock().await.worker(&settings, false).await?;
+                        worker
+                            .repair_bookmark_order(&settings, &AtomicBool::new(false))
+                            .await
+                    })?;
+                    changed.then(Library::reload).transpose()
+                })
+                .await;
+            match result {
+                Ok(Some(data)) => {
+                    let _ = this.update(cx, |this, cx| this.publish_local(Arc::new(data), cx));
+                }
+                Ok(None) => {}
+                Err(e) => log::warn!("Bookmark order repair failed: {e}"),
+            }
+        })
+        .detach();
     }
     fn publish_local(&mut self, data: Arc<Library>, cx: &mut Context<Self>) {
         self.discard_feeds();
@@ -299,7 +332,7 @@ impl Desktop {
         let text = self.input.read(cx).value();
         let query_backend = self.preferences.local_ai.query_backend();
         let spec = self.spec.clone();
-        let newest =
+        let bookmark_order =
             spec.scope == Scope::Bookmarks && text.trim().is_empty() && !self.editor.relevance;
         let session = self.session.clone();
         cx.spawn(async move |this, cx| {
@@ -321,8 +354,8 @@ impl Desktop {
                         return Err(String::new());
                     }
                     let mut plan = SearchPlan::compile(&text, spec)?;
-                    if newest {
-                        plan = plan.newest_first();
+                    if bookmark_order {
+                        plan = plan.recently_bookmarked();
                     }
                     let mut note = data.warning.clone().unwrap_or_default();
                     let ranking = if plan.intelligence.is_empty() {
@@ -749,6 +782,14 @@ impl Desktop {
                     self.view_at(i, window, cx);
                     i
                 }
+                "c" if pixiv_manager::platform::primary_key(
+                    event.keystroke.modifiers.control,
+                    event.keystroke.modifiers.platform,
+                ) && !self.gallery.selection.is_empty() =>
+                {
+                    self.copy_selected(cx);
+                    i
+                }
                 "a" if pixiv_manager::platform::primary_key(
                     event.keystroke.modifiers.control,
                     event.keystroke.modifiers.platform,
@@ -1123,11 +1164,24 @@ impl Desktop {
         .w_full();
         let mut header = chrome::row().gap_2().px_3().pb_1().text_sm().flex_wrap();
         if !self.gallery.selection.is_empty() {
-            header = header.child(
-                Button::new("selected")
-                    .label(format!("Queue {} selected", self.gallery.selection.len()))
-                    .on_click(cx.listener(|this, _, _, cx| this.queue_selected(cx))),
-            );
+            let n = self.gallery.selection.len();
+            header = header
+                .child(
+                    Button::new("selected")
+                        .label(format!("Queue {n} selected"))
+                        .on_click(cx.listener(|this, _, _, cx| this.queue_selected(cx))),
+                )
+                .child(
+                    Button::new("copy-selected")
+                        .icon(IconName::Copy)
+                        .label(format!("Copy {n} selected"))
+                        .tooltip("Copy original images, downloading any missing ones")
+                        .loading(self.gallery.copy.is_some())
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_selected(cx))),
+                );
+            if !self.gallery.copy_status.is_empty() {
+                header = header.child(chrome::caption(self.gallery.copy_status.clone(), cx));
+            }
         }
         let mut main = div()
             .relative()
@@ -1138,6 +1192,11 @@ impl Desktop {
             .child(self.search_bar(title, count, available, window, cx));
         if !self.gallery.selection.is_empty() {
             main = main.child(header);
+        }
+        if self.browser.feed.is_none() && self.spec.scope == Scope::Bookmarks {
+            if let Some(status) = self.sync_status(cx) {
+                main = main.child(status);
+            }
         }
         if !self.notice.is_empty() {
             main = main.child(div().px_3().pb_2().text_sm().child(self.notice.clone()));
@@ -1165,7 +1224,7 @@ impl Desktop {
             } else {
                 (
                     "No bookmarks yet",
-                    "Sync your bookmarks in Settings → Accounts.",
+                    "Choose Sync above to import them from Pixiv and Twitter.",
                 )
             };
             main =
@@ -1280,6 +1339,9 @@ impl Desktop {
                     }),
                 ))
                 .child(menu);
+        }
+        if let Some(prompt) = self.update_prompt(cx) {
+            main = main.child(prompt);
         }
         root.child(rail)
             .child(main)

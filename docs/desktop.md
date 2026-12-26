@@ -16,13 +16,13 @@ indexing scan the gallery without moving artwork.
 
 The desktop opens **Twitter** on the For You timeline. Without a cookie file,
 the Twitter tab shows a setup message. The local library remains available.
-**Bookmarks** combines all three providers, newest creation date first.
+**Bookmarks** combines all three providers, most recently bookmarked first.
 **Extra** shows only unbookmarked works stored in the artwork folder.
 The CLI also supports `--scope downloads` for all downloaded works and
 `--scope combined` for the full library.
 Use Settings → Accounts to sign in to Pixiv, choose
-exported cookie files, check the Bilibili session and sync Pixiv bookmarks
-or Twitter likes. Bookmarking or following through the viewer can change a
+exported cookie files, check the Bilibili session and re-read all Pixiv
+bookmarks or Twitter likes. Bookmarking or following through the viewer can change a
 provider account. The offline library command does not need credentials.
 
 Type a phrase such as `blue hair` in the search field. Use ↑ and ↓ to
@@ -33,6 +33,16 @@ matching artwork. Type `#` to browse popular tags. Use `-#` for exclusions and `
 alternatives. Double-click a pill to edit or click its × to remove it.
 Try `provider:sky`, `translation:sky`, `auto:blue_hair`, `character:name`
 or `correction:sky` for source-specific matches.
+
+### Syncing bookmarks
+
+**Sync** in the Bookmarks toolbar imports new Pixiv bookmarks and Twitter
+likes, then downloads every bookmark that lacks originals in the artwork
+folder, including works with only some of their pages. If one provider is
+signed out or offline, the other still syncs. A sync reads each list from the
+top and stops where the previous one began, then continues an interrupted
+import. It never removes works that you unbookmarked on the site. The sync
+buttons in Settings → Accounts read the complete list again.
 
 ### Searching bookmarks
 
@@ -157,6 +167,17 @@ Partial and select which tag sources to search. The Pixiv and Ranking
 tabs hold online options. The clock opens recent and saved searches.
 Use the star to save or unsave the current query. The sort menu lets you
 change direction, drag rules into priority order or switch to relevance.
+Bookmarks defaults to **Recently bookmarked** (`order:added`), the order in
+which works were bookmarked; choose **Newest** (`order:date`) for creation
+date. Pixiv and Twitter supply that order but no
+timestamps. A sync therefore arranges each provider's works in that
+provider's order, and works bookmarked in the app go first. A work
+bookmarked on the site goes directly after the newer work that the provider
+lists before it, or first if there is none. Its place among other providers'
+works is approximate. Libraries saved by earlier versions are reordered
+automatically: once, in the background, the desktop re-reads the bookmark
+list of each signed-in provider. If a provider is signed out or offline,
+the app tries again at a later launch.
 Filters and explicit sorts edit the same expressions you type.
 For example, enter `views:>1000 is:downloaded order:bookmarks`. The editor
 underlines keywords, comparisons, values, sorts and errors in different
@@ -294,6 +315,23 @@ cores gave 38.9–42.5 FPS and 36.2–39.4 FPS respectively. A narrower affinity
 at 930×680 yielded 41.7–49.6 FPS. One further unpinned run showed
 28.2–29.2 and 29.0–38.1 FPS while CPU contention persisted. These figures do not establish sustained
 60 FPS. The earlier and final runs had different levels of CPU contention.
+
+## Updates
+
+Release builds for Linux and Windows ask GitHub for the latest release at
+startup and every 12 hours. The request contains no account data. When a newer
+version exists, the gallery offers **Update now**, **Later** (until the next
+launch) and **Skip version**. An update downloads the archive, compares it with
+the SHA-256 that GitHub publishes, and starts the new CLI once to confirm that
+it runs on this system. Only then does it replace the desktop program and the
+CLI beside it. If a step fails, the installed version stays in place. The new
+version runs after **Restart now** or at the next launch.
+
+The checksum detects a damaged download. Releases are not signed, so an update
+is as trustworthy as the GitHub account that publishes it. The program folder
+must be writable. Builds inside a Cargo `target` directory never update
+themselves. Settings → Advanced → Updates has a manual check and turns off the
+automatic one.
 
 ## Remaining verification
 

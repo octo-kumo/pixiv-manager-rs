@@ -30,25 +30,30 @@ fn test_onboarding_server_starts_and_returns_url() {
     );
 }
 
-#[test]
-fn test_onboarding_server_receives_token() {
+fn onboarding_request(addr: &str, request: &str) -> String {
     use std::io::{Read, Write};
     use std::net::TcpStream;
+    use std::time::Duration;
 
+    let mut stream = TcpStream::connect(addr).expect("connect to server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response
+}
+
+fn onboarding_endpoint() -> (String, String, std::sync::mpsc::Receiver<String>) {
     let (url, rx) = pixiv_manager::onboarding_server::start_server("https://example.com/login");
     let addr = url.strip_prefix("http://").unwrap();
 
     // The token endpoint carries a per-session nonce path segment. Fetch the
     // served page and discover it, exactly as a browser would.
-    let mut stream = TcpStream::connect(addr).expect("connect to server");
-    let get = format!(
-        "GET / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-        addr
-    );
-    stream.write_all(get.as_bytes()).expect("write GET");
-    let mut response = Vec::new();
-    let _ = stream.read_to_end(&mut response);
-    let html = String::from_utf8_lossy(&response);
+    let get = format!("GET / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    let html = onboarding_request(addr, &get);
+    assert!(html.contains("https://app-api.pixiv.net/web/v1/users/auth/pixiv/callback?code=..."));
     let token_path = html
         .lines()
         .find_map(|line| {
@@ -58,25 +63,53 @@ fn test_onboarding_server_receives_token() {
         })
         .unwrap_or_else(|| panic!("nonce path not found in served HTML"));
 
-    // POST the token to the discovered nonce path.
-    let mut stream = TcpStream::connect(addr).expect("connect to server");
-    let body = "test_token_from_test";
+    (addr.to_owned(), token_path, rx)
+}
+
+fn post_callback(addr: &str, path: &str, body: &str) -> String {
     let request = format!(
-        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
-        token_path,
-        addr,
-        body.len(),
-        body
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
     );
-    stream.write_all(request.as_bytes()).expect("write");
+    onboarding_request(addr, &request)
+}
 
-    // Read response (don't care about content, just that server responds)
-    let mut response = String::new();
-    let _ = stream.read_to_string(&mut response);
+#[test]
+fn test_onboarding_server_receives_token() {
+    let (addr, path, rx) = onboarding_endpoint();
+    assert!(post_callback(&addr, &path, "  ").starts_with("HTTP/1.1 400"));
+    assert!(rx.try_recv().is_err());
 
-    // Server should have sent the token through the channel
-    let received = rx.recv().expect("should receive token");
-    assert_eq!(received, "test_token_from_test");
+    let callback = "pixiv://account/login?code=fixture&via=login";
+    assert!(post_callback(&addr, &path, callback).starts_with("HTTP/1.1 200"));
+    assert_eq!(rx.try_recv().unwrap(), callback);
+}
+
+#[test]
+fn onboarding_keeps_session_open_after_intermediate_pixiv_link() {
+    let (addr, path, rx) = onboarding_endpoint();
+    let intermediate = concat!(
+        "https://accounts.pixiv.net/post-redirect?return_to=",
+        "https%3A%2F%2Fapp-api.pixiv.net%2Fweb%2Fv1%2Fusers%2Fauth%2Fpixiv%2Fstart",
+        "%3Fcode_challenge%3Dfixture%26code_challenge_method%3DS256"
+    );
+    for link in [intermediate, "pixiv://account/login?code=&via=login"] {
+        assert!(post_callback(&addr, &path, link).starts_with("HTTP/1.1 422"));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+    }
+    let callback = "https://app-api.pixiv.net/web/v1/users/auth/pixiv/callback?code=fixture";
+    assert!(post_callback(&addr, &path, callback).starts_with("HTTP/1.1 200"));
+    assert_eq!(rx.try_recv().unwrap(), callback);
+}
+
+#[test]
+fn onboarding_rejects_submission_after_receiver_closes() {
+    let (addr, path, rx) = onboarding_endpoint();
+    drop(rx);
+    assert!(post_callback(&addr, &path, "fixture").starts_with("HTTP/1.1 410"));
 }
 
 #[test]

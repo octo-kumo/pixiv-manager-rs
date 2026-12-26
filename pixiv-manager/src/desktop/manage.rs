@@ -4,6 +4,7 @@ use gpui_kit::component::{
     Disableable,
 };
 use intelligence::{models, Pack, Progress};
+use pixiv_manager::app::{services::online::PIXIV_SIGN_IN_REQUIRED, state::Settings};
 use std::sync::atomic::AtomicBool;
 
 #[derive(Default)]
@@ -16,10 +17,18 @@ pub(super) struct Management {
     usage: Vec<(&'static str, u64)>,
     installed: HashSet<Pack>,
     pub(super) status: String,
-    cancel: Option<Arc<AtomicBool>>,
+    pub(super) sync: BookmarkSync,
+    pub(super) cancel: Option<Arc<AtomicBool>>,
     progress: Arc<Mutex<Option<Progress>>>,
     confirm: Option<Pack>,
     clear_confirm: bool,
+}
+/// The sync started from the Bookmarks view. It spans two jobs: the import,
+/// then the download queue. Its state is shown there instead of in Settings.
+#[derive(Default)]
+pub(super) struct BookmarkSync {
+    pub running: bool,
+    pub note: String,
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Action {
@@ -31,6 +40,7 @@ pub(super) enum Action {
     Queries,
     CheckBilibili,
     Sync(bool),
+    SyncLatest,
     Reindex(u64),
     SignIn,
     Verify,
@@ -45,6 +55,53 @@ pub(super) enum Action {
     Install(Pack),
     Remove(Pack),
 }
+impl BookmarkSync {
+    /// Record how the sync ended, unless the job was started from Settings.
+    fn finish(&mut self, result: &str) {
+        if std::mem::take(&mut self.running) {
+            if !self.note.is_empty() {
+                self.note.push_str(" · ");
+            }
+            self.note.push_str(result);
+        }
+    }
+}
+
+/// Bookmarks to download after a sync. A request that needs a signed-out
+/// provider would pause the queue for every other artwork, so leave it out.
+fn missing_downloads(library: &Library, [pixiv, twitter]: [bool; 2]) -> Vec<u64> {
+    library
+        .missing_bookmarks()
+        .filter(|work| {
+            if media::is_pixiv(work.id) {
+                pixiv
+            } else {
+                (twitter && media::is_twitter(work.id))
+                    || !core::collect_download_urls(work).is_empty()
+            }
+        })
+        .map(|work| work.id)
+        .collect()
+}
+
+/// Files of works that left the queue since `before`.
+fn finished_downloads(
+    before: &[u64],
+    queue: &io::library::DownloadQueue,
+    gallery: &std::path::Path,
+) -> Vec<(u64, BTreeMap<usize, std::path::PathBuf>)> {
+    let open: HashSet<_> = queue.remaining.iter().chain(&queue.failed).collect();
+    before
+        .iter()
+        .filter(|id| !open.contains(id))
+        .filter_map(|&id| {
+            let dir = core::migrate_download_dir(gallery, id)?;
+            let pages = core::download_pages(&dir, id).ok()?;
+            (!pages.is_empty()).then_some((id, pages))
+        })
+        .collect()
+}
+
 impl Desktop {
     pub(super) fn watch_memory(cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| loop {
@@ -91,16 +148,49 @@ impl Desktop {
         .detach()
     }
 
+    fn apply_pixiv_sign_in(&mut self, saved: Settings, cx: &mut Context<Self>) {
+        // Other preferences may have changed while the browser was open.
+        Arc::make_mut(&mut self.preferences).refresh_token = saved.refresh_token;
+        self.browser.client = Default::default();
+        self.discard_feeds();
+        if self.notice == PIXIV_SIGN_IN_REQUIRED {
+            self.notice.clear();
+            if !self.browser.pending && self.library.catalog.documents.is_empty() {
+                if let Some(feed) = self.browser.feed.clone() {
+                    self.browse(feed, false, cx);
+                }
+            }
+        }
+    }
+
     pub(super) fn manage(&mut self, action: Action, cx: &mut Context<Self>) {
         if !matches!(action, Action::Reindex(_)) {
             self.manager.open = true;
         }
+        self.start(action, cx)
+    }
+
+    /// Import new Pixiv bookmarks and Twitter likes, then download every
+    /// bookmark that has no local copy.
+    pub(super) fn sync_bookmarks(&mut self, cx: &mut Context<Self>) {
+        if self.manager.cancel.is_none() {
+            self.manager.sync = BookmarkSync {
+                running: true,
+                note: String::new(),
+            };
+            self.start(Action::SyncLatest, cx)
+        }
+    }
+
+    /// Run a job without opening Settings.
+    fn start(&mut self, action: Action, cx: &mut Context<Self>) {
         cx.notify();
         if self.manager.cancel.is_some() {
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
         self.manager.cancel = Some(cancel.clone());
+        let stopped = cancel.clone();
         self.manager.running = Some(action);
         self.manager.confirm = None;
         self.manager.progress = Default::default();
@@ -120,7 +210,7 @@ impl Desktop {
             Action::Optimize => "Optimizing verified collections…",
             Action::Recover => "Restoring verified generations…",
             Action::Resume => "Resuming downloads…",
-            Action::Sync(_) => "Synchronizing bookmarks…",
+            Action::Sync(_) | Action::SyncLatest => "Synchronizing bookmarks…",
             Action::CheckBilibili => "Checking Bilibili session…",
             Action::Queries => "Refreshing Twitter query IDs…",
             Action::Reindex(_) => "Reindexing artwork…",
@@ -146,6 +236,9 @@ impl Desktop {
                     let repaired=matches!(action,Action::Recover)&&io::config::recover_malformed(&paths)?;
                     changes.flush()?;
                     let mut summary = String::from("Ready");
+                    let mut signed_in = None;
+                    // Pixiv, Twitter
+                    let mut synced = [false; 2];
                     let gallery = settings
                         .gallery_path
                         .clone()
@@ -181,6 +274,39 @@ impl Desktop {
                                     .await
                             })?;
                             summary = format!("Imported {count} bookmarks")
+                        }
+                        Action::SyncLatest => {
+                            // One provider being signed out or offline must not
+                            // stop the other.
+                            let mut count = 0;
+                            let mut problems = vec![];
+                            for likes in [false, true] {
+                                if cancel.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                let result = feeds::runtime().block_on(async {
+                                    let mut worker = client.lock().await.worker(&settings, !likes).await?;
+                                    worker.sync_latest(&settings, likes, &cancel, &progress).await
+                                });
+                                match result {
+                                    Ok(n) => {
+                                        count += n;
+                                        synced[likes as usize] = true;
+                                    }
+                                    Err(e) => problems.push(e),
+                                }
+                            }
+                            summary = match count {
+                                _ if cancel.load(Ordering::Relaxed) => "Sync cancelled".into(),
+                                0 if synced == [false; 2] => "Sync failed".into(),
+                                0 => "No new bookmarks".into(),
+                                1 => "1 new bookmark".into(),
+                                n => format!("{n} new bookmarks"),
+                            };
+                            for problem in problems {
+                                summary.push_str(" · ");
+                                summary.push_str(&problem);
+                            }
                         }
                         Action::CheckBilibili => {
                             let due = feeds::runtime().block_on(async {
@@ -227,11 +353,11 @@ impl Desktop {
                             )?;
                         }
                         Action::SignIn => {
-                            super::feeds::runtime().block_on(
-                                pixiv_manager::app::services::sign_in(cancel, |url| {
+                            signed_in = Some(super::feeds::runtime().block_on(
+                                pixiv_manager::app::services::sign_in(cancel.clone(), |url| {
                                     open::that(url).is_ok()
                                 }),
-                            )?;
+                            )?);
                             summary = "Pixiv sign-in complete".into();
                         }
                         Action::Verify => {
@@ -364,12 +490,23 @@ impl Desktop {
                             | Action::ClearPreviews
                             | Action::Reindex(_)
                             | Action::Sync(_)
+                            | Action::SyncLatest
                             | Action::Resume
                             | Action::Recover
                             | Action::Reload
                     )
                     .then(Library::reload)
                     .transpose()?;
+                    if let Some(data) = updated.as_ref().filter(|_| {
+                        action == Action::SyncLatest && !cancel.load(Ordering::Relaxed)
+                    }) {
+                        let missing = missing_downloads(data, synced);
+                        if !missing.is_empty() {
+                            io::library::edit_queue(|q| {
+                                options::queue_works(q, missing.iter().copied())
+                            })?;
+                        }
+                    }
                     let queue = io::library::DownloadQueue::open(&paths.download_queue_file());
                     let memory = pixiv_manager::platform::memory_stats();
                     let diagnostics = format!(
@@ -379,7 +516,7 @@ impl Desktop {
                         memory.process_used_mb.unwrap_or_default(),
                         library.index.pages.len()
                     );
-                    Ok::<_, String>((usage, installed, updated, summary, queue, diagnostics))
+                    Ok::<_, String>((usage, installed, updated, signed_in, summary, queue, diagnostics))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -391,15 +528,26 @@ impl Desktop {
                     .try_lock()
                     .ok()
                     .and_then(|s| s.loaded());
+                let mut download = false;
                 match result {
-                    Err(e) => this.manager.status = e,
-                    Ok((usage, installed, updated, summary, queue, diagnostics)) => {
-                        if matches!(action, Action::SignIn) {
-                            this.browser.client = Default::default();
-                            this.discard_feeds();
+                    Err(e) => {
+                        this.manager.sync.finish(&e);
+                        this.manager.status = e
+                    }
+                    Ok((usage, installed, updated, signed_in, summary, queue, diagnostics)) => {
+                        if let Some(saved) = signed_in {
+                            this.apply_pixiv_sign_in(saved, cx);
                         }
                         if let Some(usage)=usage {this.manager.usage=usage;}
                         this.manager.installed = installed;
+                        download = action == Action::SyncLatest
+                            && !stopped.load(Ordering::Relaxed)
+                            && queue.as_ref().is_ok_and(|q| !q.remaining.is_empty());
+                        if download {
+                            this.manager.sync.note = summary.clone();
+                        } else {
+                            this.manager.sync.finish(&summary);
+                        }
                         this.manager.status = summary;
                         let hits = this.gallery.hits;
                         let total = hits + this.gallery.misses;
@@ -425,6 +573,9 @@ impl Desktop {
                         }
                     }
                 }
+                if download {
+                    this.start(Action::Resume, cx);
+                }
                 cx.notify()
             });
         })
@@ -436,12 +587,23 @@ impl Desktop {
                 .timer(std::time::Duration::from_millis(200))
                 .await;
             let queue = if matches!(action, Action::Resume) && transfers.take_queue_change() {
+                let Ok((before, gallery)) = this.read_with(cx, |this, _| {
+                    (
+                        this.options.queue.remaining.clone(),
+                        this.preferences.gallery_path.clone(),
+                    )
+                }) else {
+                    break;
+                };
                 cx.background_executor()
-                    .spawn(async {
-                        io::library::DownloadQueue::open(
+                    .spawn(async move {
+                        let queue = io::library::DownloadQueue::open(
                             &AppPaths::discover().download_queue_file(),
                         )
-                        .ok()
+                        .ok()?;
+                        let gallery = gallery.unwrap_or_else(core::default_gallery_dir);
+                        let saved = finished_downloads(&before, &queue, &gallery);
+                        Some((queue, saved))
                     })
                     .await
             } else {
@@ -457,10 +619,15 @@ impl Desktop {
                     {
                         return false;
                     }
-                    if let Some(q) = queue {
-                        this.options.queue = q;
+                    if let Some((queue, saved)) = queue {
+                        this.options.queue = queue;
+                        if !saved.is_empty() {
+                            this.browser.downloads.extend(saved);
+                            this.gallery.retry_missing();
+                            cx.notify();
+                        }
                     }
-                    if this.manager.open {
+                    if this.manager.open || this.manager.sync.running {
                         cx.notify();
                     }
                     true
@@ -473,12 +640,56 @@ impl Desktop {
         .detach();
     }
 
-    pub(super) fn settings_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Progress of a bookmark sync, or its result until dismissed.
+    pub(super) fn sync_status(&self, cx: &Context<Self>) -> Option<Div> {
+        let sync = &self.manager.sync;
+        if !sync.running && sync.note.is_empty() {
+            return None;
+        }
+        let mut text = sync.note.clone();
+        if sync.running {
+            if !text.is_empty() {
+                text.push_str(" · ");
+            }
+            text.push_str(&self.job_status());
+        }
+        let button = if sync.running {
+            Button::new("cancel-sync")
+                .label("Cancel")
+                .on_click(cx.listener(|d, _, _, _| {
+                    if let Some(cancel) = &d.manager.cancel {
+                        cancel.store(true, Ordering::Relaxed)
+                    }
+                }))
+        } else {
+            Button::new("dismiss-sync")
+                .label("Dismiss")
+                .on_click(cx.listener(|d, _, _, cx| {
+                    d.manager.sync.note.clear();
+                    cx.notify()
+                }))
+        };
+        Some(
+            chrome::row()
+                .flex_shrink_0()
+                .px_3()
+                .pb_1()
+                .gap_2()
+                .child(chrome::caption(text, cx).flex_1().min_w_0())
+                .child(button.small().ghost()),
+        )
+    }
+
+    pub(super) fn job_status(&self) -> String {
         let busy = self.manager.cancel.is_some();
         let mut status = self.manager.status.clone();
         if busy {
             if let Some(p) = &*self.manager.progress.lock().unwrap() {
-                status = format!("{}    {} / {}", p.stage, p.done, p.total);
+                status = if p.total == 0 {
+                    format!("{}    {}", p.stage, p.done)
+                } else {
+                    format!("{}    {} / {}", p.stage, p.done, p.total)
+                };
                 if let Some(started) = self.manager.started {
                     let seconds = started.elapsed().as_secs_f64();
                     if seconds > 0.5 && p.done > 0 && p.total > 0 {
@@ -492,6 +703,12 @@ impl Desktop {
                 }
             }
         }
+        status
+    }
+
+    pub(super) fn settings_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let busy = self.manager.cancel.is_some();
+        let status = self.job_status();
         use chrome::{caption, nav, row};
         let filter = self.options.find.read(cx).value().trim().to_lowercase();
         let mut rail = div()
@@ -780,5 +997,114 @@ impl Desktop {
                     ),
             );
         div().size_full().flex().child(rail).child(page)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        core, finished_downloads, io, media, missing_downloads, search, Action, BookmarkSync, Feed,
+        Library, Settings, PIXIV_SIGN_IN_REQUIRED,
+    };
+    use gpui_kit::TestAppContext;
+    use pixiv_manager::test_util::mock_illust;
+    use std::sync::Arc;
+
+    #[test]
+    fn a_sync_downloads_missing_pages_from_reachable_providers() {
+        let (pixiv, tweet) = (10, media::twitter_key(10));
+        let page = |n| (n, std::path::PathBuf::from(format!("{n}.png")));
+        let mut works: Vec<_> = [pixiv, 11, 12, tweet].map(mock_illust).into();
+        // Three originals. One work has them all, one lacks two.
+        for work in &mut works[1..3] {
+            work.meta_pages = serde_json::from_value(serde_json::json!(vec![
+                serde_json::json!({"image_urls": {"original": "https://i.pximg.net/1.png"}});
+                3
+            ]))
+            .unwrap();
+        }
+        let mut library = Library::default();
+        library.files.insert(11, [page(0), page(1), page(2)].into());
+        library.files.insert(12, [page(0)].into());
+        library.catalog = search::Catalog::new(works, vec![mock_illust(99)], &library.index);
+
+        assert_eq!(missing_downloads(&library, [true; 2]), [pixiv, 12, tweet]);
+        // Tweets carry their image addresses, so they need no sign-in.
+        assert_eq!(missing_downloads(&library, [false; 2]), [tweet]);
+    }
+
+    #[test]
+    fn finished_queue_entries_reach_the_gallery() {
+        let gallery = tempfile::tempdir().unwrap();
+        for id in [1, 2, 3] {
+            let dir = core::download_dir(gallery.path(), id, "");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("0.png"), "image").unwrap();
+        }
+        let queue = io::library::DownloadQueue {
+            remaining: vec![2],
+            failed: vec![3],
+            ..Default::default()
+        };
+        // 4 was removed from the queue without being downloaded.
+        let saved = finished_downloads(&[1, 2, 3, 4], &queue, gallery.path());
+        assert_eq!(saved.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [1]);
+    }
+
+    #[test]
+    fn a_sync_reports_both_of_its_jobs() {
+        let mut sync = BookmarkSync {
+            running: true,
+            note: "3 new bookmarks".into(),
+        };
+        sync.finish("Queue complete");
+        assert!(!sync.running);
+        // A job started later from Settings leaves the result alone.
+        sync.finish("Verified");
+        assert_eq!(sync.note, "3 new bookmarks · Queue complete");
+    }
+
+    #[gpui_kit::test]
+    fn syncing_from_bookmarks_stays_in_the_gallery(cx: &mut TestAppContext) {
+        let (view, cx) = crate::tests::window(cx);
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            view.update(cx, |desktop, cx| {
+                desktop.sync_bookmarks(cx);
+                assert!(desktop.manager.sync.running && !desktop.manager.open);
+                assert_eq!(desktop.manager.running, Some(Action::SyncLatest));
+                assert!(desktop.sync_status(cx).is_some());
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn pixiv_sign_in_updates_account_without_reverting_preferences(cx: &mut TestAppContext) {
+        let (view, cx) = crate::tests::window(cx);
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            view.update(cx, |desktop, cx| {
+                let client = desktop.browser.client.clone();
+                let prefs = Arc::make_mut(&mut desktop.preferences);
+                prefs.refresh_token = None;
+                prefs.grid_size = 321;
+                desktop.browser.feed = Some(Feed::Recommended);
+                desktop.notice = PIXIV_SIGN_IN_REQUIRED.into();
+
+                desktop.apply_pixiv_sign_in(
+                    Settings {
+                        refresh_token: Some("fixture".into()),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+
+                assert!(desktop.preferences.refresh_token.is_some());
+                assert_eq!(desktop.preferences.grid_size, 321);
+                assert!(!Arc::ptr_eq(&client, &desktop.browser.client));
+                assert!(desktop.notice.is_empty());
+                assert!(desktop.browser.pending);
+            })
+        });
     }
 }

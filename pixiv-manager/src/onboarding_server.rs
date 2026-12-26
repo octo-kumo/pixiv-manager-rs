@@ -11,6 +11,25 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+pub(crate) const PIXIV_CALLBACK_URL: &str =
+    "https://app-api.pixiv.net/web/v1/users/auth/pixiv/callback";
+
+/// Only the final redirect carries an authorization code. In particular, the
+/// accounts page's return_to URL contains the challenge for starting a login.
+pub(crate) fn extract_oauth_code(input: &str) -> Option<String> {
+    let input = input.trim();
+    let (base, _) = input.split_once('?')?;
+    if !matches!(base, PIXIV_CALLBACK_URL | "pixiv://account/login") {
+        return None;
+    }
+    reqwest::Url::parse(input)
+        .ok()?
+        .query_pairs()
+        .find_map(|(key, value)| {
+            (key == "code" && !value.trim().is_empty()).then(|| value.into_owned())
+        })
+}
+
 /// Placeholder in [`HTML_PAGE`] replaced with the Pixiv login URL.
 const LOGIN_URL_PLACEHOLDER: &str = "__LOGIN_URL__";
 
@@ -45,6 +64,7 @@ const HTML_PAGE: &str = r#"<!DOCTYPE html>
   a { color: #89b4fa; }
   code { background: #1e1e2e; padding: 2px 6px; border-radius: 4px; font-size: 12px;
     word-break: break-all; }
+  .callback { display: block; margin: 12px 0; padding: 10px; line-height: 1.5; }
   .login-btn {
     display: inline-block; background: #89b4fa; color: #1e1e2e; text-decoration: none;
     padding: 12px 24px; border-radius: 6px; font-size: 15px; font-weight: 600;
@@ -71,58 +91,69 @@ const HTML_PAGE: &str = r#"<!DOCTYPE html>
 
   <div class="step">
     <span class="step-num">1</span>
-    Click the button below to log in to Pixiv (opens in a new tab):
+    Open Pixiv in a new tab. Before finishing sign-in, open Developer Tools
+    (<code>F12</code>) in that tab, select <strong>Network</strong> and enable
+    <strong>Preserve log</strong> or <strong>Persist Logs</strong>.
     <br>
     <a href="__LOGIN_URL__" target="_blank" rel="noopener" class="login-btn">Log in with Pixiv</a>
   </div>
 
   <div class="step">
     <span class="step-num">2</span>
-    After logging in, the browser will try to open a
-    <code>pixiv://account/login?code=...</code> link and show an
-    <strong>"can't open this link"</strong> error page — that's normal.
-    Copy the <strong>full URL</strong> from your browser's address bar.
-    It looks like:
-    <br><br>
-    <code>pixiv://account/login?code=...&amp;via=login</code>
-    <br><br>
-    <em>Tip: if the address bar doesn't show it, press <code>F12</code> →
-    Network tab → click the last <code>callback</code> / <code>pixiv://</code>
-    entry and copy its URL.</em>
+    After signing in, filter <strong>Network</strong> by <code>callback</code>.
+    Select the request that looks like this.
+    <code class="callback">__CALLBACK_URL__?code=...</code>
+    Copy the full <strong>Request URL</strong>, including your <code>code=</code>
+    value. The <code>post-redirect</code> page in the address bar is an earlier step.
+    <p>You can also use the <code>pixiv://account/login?code=...</code> link
+    from the <strong>Location</strong> response header.</p>
   </div>
 
-  <div class="step">
+  <div class="step" id="submission">
     <span class="step-num">3</span>
-    Paste the URL (or just the <code>code</code> value) below and click Continue:
-    <input type="text" id="token" placeholder="Paste the URL from your address bar...">
-    <button onclick="submitToken()">Continue</button>
-    <div class="error" id="error">Please paste the callback URL.</div>
+    Paste the full URL or just the <code>code</code> value and click Continue.
+    <input type="text" id="token" placeholder="Paste the callback URL or code...">
+    <button onclick="submitToken(this)">Continue</button>
+    <div class="error" id="error" role="alert"></div>
   </div>
 
   <div class="success" id="success">
-    ✅ Token received! You can close this tab and return to the app.
+    ✅ Link received. Return to Pixiv Manager to check your sign-in status.
   </div>
 </div>
 <script>
-async function submitToken() {
-  const token = document.getElementById('token').value.trim();
+async function submitToken(button) {
+  const input = document.getElementById('token');
+  const error = document.getElementById('error');
+  const token = input.value.trim();
   if (!token) {
-    document.getElementById('error').style.display = 'block';
+    error.textContent = 'Please paste the callback URL.';
+    error.style.display = 'block';
     return;
   }
-  document.getElementById('error').style.display = 'none';
-  try {
-    await fetch('/token/__NONCE__', {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain' },
-      body: token
-    });
-    document.getElementById('success').style.display = 'block';
-    document.querySelector('.step:last-of-type').style.opacity = '0.5';
-  } catch(e) {
-    document.getElementById('error').textContent = 'Failed to submit. Is the app still running?';
-    document.getElementById('error').style.display = 'block';
+  error.style.display = 'none';
+  button.disabled = true;
+  const response = await fetch('/token/__NONCE__', {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain' },
+    body: token
+  }).catch(() => null);
+  if (!response?.ok) {
+    if (response?.status === 422) {
+      error.textContent = 'In Network, filter by callback and copy the full Request URL from your browser. It must include code=.';
+      input.select();
+    } else {
+      error.textContent = response
+        ? 'Submission rejected. Start sign-in again in the app.'
+        : 'Could not reach Pixiv Manager. Start sign-in again in the app.';
+    }
+    error.style.display = 'block';
+    button.disabled = false;
+    return;
   }
+  input.value = '';
+  document.getElementById('submission').hidden = true;
+  document.getElementById('success').style.display = 'block';
 }
 </script>
 </body>
@@ -151,6 +182,7 @@ pub(crate) fn start_cancellable(
 
     let html = HTML_PAGE
         .replace(LOGIN_URL_PLACEHOLDER, login_url)
+        .replace("__CALLBACK_URL__", PIXIV_CALLBACK_URL)
         .replace(NONCE_PLACEHOLDER, &nonce);
 
     log::info!("[onboarding] Starting TCP server on 127.0.0.1:0...");
@@ -179,15 +211,7 @@ pub(crate) fn start_cancellable(
                             .map(|a| a.to_string())
                             .unwrap_or_else(|_| "unknown".into())
                     );
-                    if let Some(token) =
-                        handle_connection(stream, &tx, &html, &nonce, &expected_host)
-                    {
-                        log::info!(
-                            "[onboarding] Token received (len={}), sending to channel and stopping server",
-                            token.len()
-                        );
-                        let _ = tx.send(token);
-                        log::info!("[onboarding] Token sent to channel, server thread exiting");
+                    if handle_connection(stream, &tx, &html, &nonce, &expected_host).is_some() {
                         break;
                     }
                 }
@@ -206,13 +230,14 @@ pub(crate) fn start_cancellable(
     Ok((url, rx))
 }
 
+/// Stop accepting connections after the first accepted submission.
 fn handle_connection(
     mut stream: TcpStream,
-    _token_tx: &mpsc::Sender<String>,
+    token_tx: &mpsc::Sender<String>,
     html: &str,
     nonce: &str,
     expected_host: &str,
-) -> Option<String> {
+) -> Option<()> {
     log::debug!("[onboarding] handle_connection: reading request...");
     let mut reader = BufReader::new(stream.try_clone().ok()?);
     let mut request_line = String::new();
@@ -285,15 +310,30 @@ fn handle_connection(
             // Log length only — never the token itself (or even a prefix).
             log::info!("[onboarding] Token parsed (len={})", token.len());
 
-            let response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
-            let _ = stream.write_all(response.as_bytes());
-
-            if !token.is_empty() {
-                Some(token)
-            } else {
-                log::warn!("[onboarding] POST {} had empty body", p);
-                None
+            if token.is_empty() {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                return None;
             }
+            // Keep waiting on the same PKCE session for a corrected link. A
+            // URL must never fall through to the bare code/refresh token path.
+            if (token.contains("://") || token.contains('?'))
+                && extract_oauth_code(&token).is_none()
+            {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 422 Unprocessable Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                return None;
+            }
+            // Acknowledge delivery to the app. Pixiv verification happens there.
+            let response = if token_tx.send(token).is_ok() {
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
+            } else {
+                "HTTP/1.1 410 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            };
+            let _ = stream.write_all(response.as_bytes());
+            Some(())
         }
         _ => {
             log::warn!("[onboarding] Unknown route: {} {}", method, path);

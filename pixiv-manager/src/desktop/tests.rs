@@ -65,7 +65,9 @@ fn seed(view: &Entity<Desktop>, cx: &mut VisualTestContext, n: u64) -> tempfile:
     let path = temp.path().join("0.png");
     image::RgbaImage::new(16, 23).save(&path).unwrap();
     let mut data = pixiv_manager::library::Library::default();
+    // Bookmarked in ID order, so the highest ID is the most recent.
     let works = (1..=n)
+        .rev()
         .map(|id| {
             data.files.insert(
                 id,
@@ -281,17 +283,42 @@ fn natural_phrase_completes_in_place(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn bookmarks_default_to_newest_but_respect_sort(cx: &mut TestAppContext) {
+fn bookmarks_default_to_recently_bookmarked_but_respect_sort(cx: &mut TestAppContext) {
     let (view, cx) = window(cx);
     let _files = seed(&view, cx, 5);
-    cx.update(|w, cx| {
+    // Bookmark order disagrees with both IDs and creation dates.
+    cx.update(|_, cx| {
         view.update(cx, |d, cx| {
-            assert_eq!(d.hits[0].key.id, 5);
-            d.edit("order:", "order:date_asc", w, cx)
+            let mut data = pixiv_manager::library::Library::default();
+            data.files = d.library.files.clone();
+            data.catalog = pixiv_manager::search::Catalog::new(
+                [2, 5, 1, 4, 3]
+                    .map(pixiv_manager::test_util::mock_illust)
+                    .to_vec(),
+                vec![],
+                &data.index,
+            );
+            d.replace_library(std::sync::Arc::new(data));
+            d.refresh(cx);
         })
     });
     cx.run_until_parked();
-    cx.update(|_, cx| assert_eq!(view.read(cx).hits[0].key.id, 1));
+    let ids = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            view.read(cx)
+                .hits
+                .iter()
+                .map(|h| h.key.id)
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(ids(cx), [2, 5, 1, 4, 3]);
+    cx.update(|w, cx| view.update(cx, |d, cx| d.edit("order:", "order:date", w, cx)));
+    cx.run_until_parked();
+    assert_eq!(ids(cx), [5, 4, 3, 2, 1]);
+    cx.update(|w, cx| view.update(cx, |d, cx| d.edit("order:date", "order:added_asc", w, cx)));
+    cx.run_until_parked();
+    assert_eq!(ids(cx), [3, 4, 1, 5, 2]);
 }
 
 #[gpui_kit::test]
@@ -458,7 +485,10 @@ fn inventory_swap_keeps_the_open_artwork_and_zoom(cx: &mut TestAppContext) {
             let mut data = pixiv_manager::library::Library::default();
             data.files = d.library.files.clone();
             data.catalog = pixiv_manager::search::Catalog::new(
-                (1..=4).map(pixiv_manager::test_util::mock_illust).collect(),
+                (1..=4)
+                    .rev()
+                    .map(pixiv_manager::test_util::mock_illust)
+                    .collect(),
                 vec![],
                 &data.index,
             );

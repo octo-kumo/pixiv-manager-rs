@@ -147,7 +147,7 @@ impl SortKeyValue for SortKey {
                 w * h
             }
             SortKey::Pages => illust.page_count.unwrap_or(1) as f64,
-            SortKey::Srgb | SortKey::Hue => 0.0,
+            SortKey::Srgb | SortKey::Hue | SortKey::Added => 0.0,
         }
     }
 }

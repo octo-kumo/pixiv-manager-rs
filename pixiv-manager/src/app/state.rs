@@ -248,6 +248,12 @@ pub struct Settings {
     /// mode.
     #[serde(default)]
     pub bilibili_user_ids: Vec<u64>,
+    /// Ask GitHub for a newer release at startup and twice a day.
+    #[serde(default = "default_true")]
+    pub check_updates: bool,
+    /// The release the user chose not to be asked about again.
+    #[serde(default)]
+    pub skipped_update: Option<String>,
 }
 
 fn default_auto_preload() -> u32 {
@@ -372,6 +378,8 @@ impl Default for Settings {
             twitter_cookie_path: None,
             bilibili_cookie_path: None,
             bilibili_user_ids: Vec::new(),
+            check_updates: default_true(),
+            skipped_update: None,
         }
     }
 }

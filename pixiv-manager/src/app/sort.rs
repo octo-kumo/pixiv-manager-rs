@@ -39,6 +39,9 @@ pub enum SortKey {
     Pages,
     Srgb,
     Hue,
+    /// When the work entered the bookmark library. This is collection order,
+    /// not artwork metadata: the offline search compares catalog rows.
+    Added,
 }
 
 impl SortKey {
@@ -77,6 +80,8 @@ impl SortKey {
                 w * h
             }
             SortKey::Pages => illust.page_count() as f64,
+            // A stable sort keeps a bookmark-ordered slice as it is.
+            SortKey::Added => 0.0,
             SortKey::Srgb => match color {
                 Some(c) => palettes
                     .get(&illust.id)

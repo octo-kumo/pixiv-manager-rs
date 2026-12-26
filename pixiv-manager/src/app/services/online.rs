@@ -16,6 +16,8 @@ use std::{
     sync::Arc,
 };
 
+pub const PIXIV_SIGN_IN_REQUIRED: &str = "Sign in to Pixiv first";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Feed {
     Recommended,
@@ -115,6 +117,173 @@ impl Drop for ActiveTransfer {
     }
 }
 
+type BookmarkPage = (Vec<Illustration>, Option<String>);
+
+/// Where a bookmark walk starts and stops. Between walks, every bookmark from
+/// the recorded head down to the saved cursor is in the library.
+enum Walk {
+    /// From the newest bookmark to the oldest.
+    Full,
+    /// From the saved cursor to the oldest.
+    Resume,
+    /// From the newest bookmark to the head of an earlier walk. Leaves the
+    /// saved cursor alone, so an interruption cannot hide a gap.
+    Until(HashSet<u64>),
+}
+
+/// Re-bookmarking moves a work to the top, so one familiar work is not proof
+/// that the walk has reached the earlier head.
+const HEAD_MATCHES: usize = 3;
+const HEAD_SIZE: usize = 20;
+
+fn bookmark_feed(likes: bool) -> Feed {
+    if likes {
+        Feed::Likes
+    } else {
+        Feed::PixivBookmarks
+    }
+}
+
+fn bookmark_head(paths: &AppPaths, likes: bool) -> PathBuf {
+    paths.bookmark_head_file(if likes { "twitter" } else { "pixiv" })
+}
+
+fn saved_cursor(path: &std::path::Path, likes: bool) -> Result<Option<String>, String> {
+    let library = io::library::BookmarkLibrary::try_load(path)?;
+    Ok(if likes {
+        library.twitter_cursor
+    } else {
+        library.cursor
+    })
+}
+
+async fn latest_bookmarks(
+    paths: &AppPaths,
+    likes: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+    progress: impl Fn(crate::intelligence::Progress),
+    mut fetch: impl AsyncFnMut(Option<String>) -> Result<BookmarkPage, String>,
+) -> Result<usize, String> {
+    let path = paths.bookmarks_file();
+    // A missing or damaged head only costs a full walk.
+    let mut head: HashSet<u64> = std::fs::read(bookmark_head(paths, likes))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    if !head.is_empty() {
+        // The library may have been reset or restored since.
+        let library = io::library::BookmarkLibrary::try_load(&path)?;
+        head.retain(|&id| library.contains(id));
+    }
+    if head.is_empty() {
+        return walk_pages(paths, likes, Walk::Full, cancel, progress, fetch)
+            .await
+            .map(|(count, _)| count);
+    }
+    let (count, finished) = walk_pages(
+        paths,
+        likes,
+        Walk::Until(head),
+        cancel,
+        &progress,
+        &mut fetch,
+    )
+    .await?;
+    if !finished || saved_cursor(&path, likes)?.is_none() {
+        return Ok(count);
+    }
+    let (older, _) = walk_pages(paths, likes, Walk::Resume, cancel, progress, fetch).await?;
+    Ok(count + older)
+}
+
+/// Returns the number of new works and whether the walk reached its end.
+async fn walk_pages(
+    paths: &AppPaths,
+    likes: bool,
+    mode: Walk,
+    cancel: &std::sync::atomic::AtomicBool,
+    progress: impl Fn(crate::intelligence::Progress),
+    mut fetch: impl AsyncFnMut(Option<String>) -> Result<BookmarkPage, String>,
+) -> Result<(usize, bool), String> {
+    use io::library::BookmarkLibrary;
+    let path = paths.bookmarks_file();
+    let mut library = BookmarkLibrary::try_load(&path)?;
+    let mut cursor = match &mode {
+        Walk::Resume if likes => library.twitter_cursor.clone(),
+        Walk::Resume => library.cursor.clone(),
+        Walk::Full | Walk::Until(_) => None,
+    };
+    let save_head = |walk: &io::library::SyncWalk| {
+        let ids = serde_json::to_vec(walk.newest(HEAD_SIZE)).map_err(|e| e.to_string())?;
+        io::write_atomic(&bookmark_head(paths, likes), &ids).map_err(|e| e.to_string())
+    };
+    let mut seen = HashSet::new();
+    let mut walk = io::library::SyncWalk::new(cursor.is_none());
+    let mut count = 0;
+    let mut empty = 0;
+    let mut matches = 0;
+    while !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        if !seen.insert(cursor.clone()) {
+            return Err("Pagination loop. Sync paused".into());
+        }
+        let (mut page, next) = fetch(cursor.clone()).await?;
+        // Twitter keeps offering a bottom cursor past the last like. Pages
+        // of text-only likes are empty too, so allow a short run of them.
+        empty = if page.is_empty() { empty + 1 } else { 0 };
+        let next = next.filter(|n| empty == 0 || (empty < 5 && Some(n) != cursor.as_ref()));
+        for item in &mut page {
+            item.is_bookmarked = Some(true);
+        }
+        let known_head = walk.newest(HEAD_SIZE).len();
+        let page = walk.observe(page);
+        let mut caught_up = false;
+        if let Walk::Until(head) = &mode {
+            matches += page.iter().filter(|work| head.contains(&work.id)).count();
+            caught_up = matches >= HEAD_MATCHES.min(head.len());
+        }
+        let apply = |library: &mut BookmarkLibrary| {
+            let added = library.reconcile(&walk, page.clone());
+            if next.is_none() || !matches!(mode, Walk::Until(_)) {
+                if likes {
+                    library.twitter_cursor = next.clone()
+                } else {
+                    library.cursor = next.clone()
+                }
+            }
+            if next.is_none() {
+                library.last_full_sync = Some(chrono::Utc::now());
+            }
+            added
+        };
+        let mut added = apply(&mut library);
+        if let Err(e) = library.save_atomic(&path) {
+            // Bookmarking in the app while a sync runs saves in between.
+            log::info!("Reloading bookmarks during sync: {e}");
+            library = BookmarkLibrary::try_load(&path)?;
+            added = apply(&mut library);
+            library.save_atomic(&path)?;
+        }
+        count += added;
+        let finished = caught_up || next.is_none();
+        match mode {
+            // The cursor saved above covers everything below this head.
+            Walk::Full if known_head < walk.newest(HEAD_SIZE).len() => save_head(&walk)?,
+            Walk::Until(_) if finished => save_head(&walk)?,
+            _ => {}
+        }
+        progress(crate::intelligence::Progress {
+            stage: bookmark_feed(likes).title().into(),
+            done: count as u64,
+            total: 0,
+        });
+        if finished {
+            return Ok((count, true));
+        }
+        cursor = next;
+    }
+    Ok((count, false))
+}
+
 impl Session {
     /// Clone the connection pool and any initialized provider clients. Only
     /// initialization needs exclusive access, never the image transfer.
@@ -149,7 +318,7 @@ impl Session {
     async fn pixiv(&mut self) -> Result<&PixivApiClient, String> {
         if self.pixiv.is_none() {
             let settings = io::config::try_load_config()?.unwrap_or_default();
-            let token = settings.refresh_token.ok_or("Sign in to Pixiv first")?;
+            let token = settings.refresh_token.ok_or(PIXIV_SIGN_IN_REQUIRED)?;
             let client = core::build_client(
                 token,
                 settings.proxy,
@@ -425,50 +594,115 @@ impl Session {
         cancel: &std::sync::atomic::AtomicBool,
         progress: impl Fn(crate::intelligence::Progress),
     ) -> Result<usize, String> {
-        use io::library::BookmarkLibrary;
-        let path = AppPaths::discover().bookmarks_file();
-        let mut library = BookmarkLibrary::try_load(&path)?;
-        let feed = if likes {
-            Feed::Likes
+        let mode = if saved_cursor(&AppPaths::discover().bookmarks_file(), likes)?.is_some() {
+            Walk::Resume
         } else {
-            Feed::PixivBookmarks
+            Walk::Full
         };
-        let mut cursor = if likes {
-            library.twitter_cursor.clone()
-        } else {
-            library.cursor.clone()
+        self.walk_bookmarks(settings, likes, mode, cancel, progress)
+            .await
+            .map(|(count, _)| count)
+    }
+
+    /// Import what was bookmarked since the last sync, then continue an
+    /// interrupted import if there is one. Unlike [`Self::sync`], this does
+    /// not re-read a complete collection.
+    pub async fn sync_latest(
+        &mut self,
+        settings: &Settings,
+        likes: bool,
+        cancel: &std::sync::atomic::AtomicBool,
+        progress: impl Fn(crate::intelligence::Progress),
+    ) -> Result<usize, String> {
+        let paths = AppPaths::discover();
+        let feed = bookmark_feed(likes);
+        latest_bookmarks(&paths, likes, cancel, progress, async |cursor| {
+            self.page(settings, &feed, cursor.as_deref()).await
+        })
+        .await
+    }
+
+    /// Libraries from before bookmark ordering appended later bookmarks.
+    /// Walk each signed-in provider's list from the top once, in the
+    /// background, so "Recently bookmarked" needs no action from the user.
+    /// Providers without credentials are retried on a later launch. Returns
+    /// whether the library changed.
+    pub async fn repair_bookmark_order(
+        &mut self,
+        settings: &Settings,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, String> {
+        let paths = AppPaths::discover();
+        let marker = paths.bookmark_order_file();
+        let mut done: Vec<String> = match std::fs::read_to_string(&marker) {
+            Ok(text) => text.lines().map(str::to_owned).collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+            Err(e) => return Err(e.to_string()),
         };
-        let mut seen = HashSet::new();
-        let mut count = 0;
-        while !cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            if !seen.insert(cursor.clone()) {
-                return Err("Pagination loop. Sync paused".into());
-            }
-            let (mut page, next) = self.page(settings, &feed, cursor.as_deref()).await?;
-            for item in &mut page {
-                item.is_bookmarked = Some(true);
-            }
-            count += library.merge(page).len();
-            if likes {
-                library.twitter_cursor = next.clone()
-            } else {
-                library.cursor = next.clone()
-            }
-            if next.is_none() {
-                library.last_full_sync = Some(chrono::Utc::now());
-            }
-            library.save_atomic(&path)?;
-            progress(crate::intelligence::Progress {
-                stage: feed.title().into(),
-                done: count as u64,
-                total: 0,
-            });
-            if next.is_none() {
+        let pending: Vec<_> = [
+            ("pixiv", false, media::is_pixiv as fn(u64) -> bool),
+            ("twitter", true, media::is_twitter),
+        ]
+        .into_iter()
+        .filter(|(name, ..)| !done.iter().any(|d| d == name))
+        .collect();
+        if pending.is_empty() {
+            return Ok(false);
+        }
+        let library = io::library::BookmarkLibrary::try_load(&paths.bookmarks_file())?;
+        let mut changed = false;
+        for (name, likes, owns) in pending {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
             }
-            cursor = next;
+            if library.illusts.iter().any(|w| owns(w.id)) {
+                let signed_in = if likes {
+                    self.twitter(settings).is_ok()
+                } else {
+                    io::config::try_load_config()?.is_some_and(|c| c.refresh_token.is_some())
+                };
+                if !signed_in {
+                    continue;
+                }
+                match self
+                    .walk_bookmarks(settings, likes, Walk::Full, cancel, |_| {})
+                    .await
+                {
+                    Ok((_, true)) => changed = true,
+                    Ok((count, false)) => {
+                        changed |= count > 0;
+                        continue;
+                    }
+                    Err(e) => {
+                        log::warn!("Bookmark order repair ({name}) paused: {e}");
+                        continue;
+                    }
+                }
+            }
+            done.push(name.to_owned());
+            io::write_atomic(&marker, done.join("\n").as_bytes()).map_err(|e| e.to_string())?;
         }
-        Ok(count)
+        Ok(changed)
+    }
+
+    async fn walk_bookmarks(
+        &mut self,
+        settings: &Settings,
+        likes: bool,
+        mode: Walk,
+        cancel: &std::sync::atomic::AtomicBool,
+        progress: impl Fn(crate::intelligence::Progress),
+    ) -> Result<(usize, bool), String> {
+        let feed = bookmark_feed(likes);
+        walk_pages(
+            &AppPaths::discover(),
+            likes,
+            mode,
+            cancel,
+            progress,
+            async |cursor| self.page(settings, &feed, cursor.as_deref()).await,
+        )
+        .await
     }
 
     async fn transfer(
@@ -509,6 +743,7 @@ impl Session {
             .http
             .get_or_insert_with(|| super::build_image_http_client(settings.proxy.as_deref()))
             .clone();
+        // Pages already opened in the viewer are copied from the original cache.
         Ok(IllustDownloader::new(
             origin,
             ImageFetcher {
@@ -517,7 +752,8 @@ impl Session {
             },
             id,
             gallery,
-        ))
+        )
+        .with_cache(self.image_cache(settings, HashSet::new)))
     }
 
     pub async fn download(
@@ -694,7 +930,7 @@ impl Session {
             let mut library = io::library::BookmarkLibrary::try_load(&path)?;
             if add {
                 work.is_bookmarked = Some(true);
-                library.merge(vec![work]);
+                library.prepend(vec![work]);
             } else {
                 library.remove(id);
             }
@@ -989,5 +1225,135 @@ mod tests {
             }
         }
         serve.await.unwrap();
+    }
+
+    /// A provider list served newest first, ten works per page.
+    struct Provider {
+        works: Vec<u64>,
+        requests: std::cell::Cell<usize>,
+    }
+    impl Provider {
+        fn page(&self, cursor: Option<String>) -> Result<BookmarkPage, String> {
+            self.requests.set(self.requests.get() + 1);
+            let start = cursor.map_or(0, |c| c.parse().unwrap());
+            let page = self.works[start.min(self.works.len())..]
+                .iter()
+                .take(10)
+                .copied()
+                .map(crate::test_util::mock_illust)
+                .collect();
+            let next = (start + 10 < self.works.len()).then(|| (start + 10).to_string());
+            Ok((page, next))
+        }
+    }
+
+    #[tokio::test]
+    async fn latest_sync_stops_at_the_previous_head_and_fills_gaps() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::rooted(dir.path().to_owned());
+        let library = || io::library::BookmarkLibrary::try_load(&paths.bookmarks_file()).unwrap();
+        let ids = || library().illusts.iter().map(|w| w.id).collect::<Vec<_>>();
+        let cancel = AtomicBool::new(false);
+        let mut provider = Provider {
+            works: (1..=100).rev().collect(),
+            requests: Default::default(),
+        };
+
+        // The first import stops after three pages.
+        let count = latest_bookmarks(
+            &paths,
+            false,
+            &cancel,
+            |_| {},
+            async |c| {
+                if provider.requests.get() == 2 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                provider.page(c)
+            },
+        )
+        .await;
+        assert_eq!(count, Ok(30));
+        assert_eq!(library().cursor.as_deref(), Some("30"));
+
+        // New bookmarks appear on the site, and one familiar work moves up.
+        // The next sync imports them and continues with the older works.
+        cancel.store(false, Ordering::Relaxed);
+        provider.works.retain(|&id| id != 95);
+        provider
+            .works
+            .splice(0..0, [95].into_iter().chain((101..=112).rev()));
+        let sync = async || {
+            latest_bookmarks(&paths, false, &cancel, |_| {}, async |c| provider.page(c)).await
+        };
+        assert_eq!(sync().await, Ok(82));
+        assert!(library().cursor.is_none());
+        assert_eq!(ids(), provider.works);
+
+        // With nothing new, one page is enough.
+        provider.requests.set(0);
+        let sync = async || {
+            latest_bookmarks(&paths, false, &cancel, |_| {}, async |c| provider.page(c)).await
+        };
+        assert_eq!(sync().await, Ok(0));
+        assert_eq!(provider.requests.get(), 1);
+
+        // Works bookmarked in the app do not hide older ones from the site.
+        let mut local = library();
+        local.prepend(
+            (201..=215)
+                .rev()
+                .map(crate::test_util::mock_illust)
+                .collect(),
+        );
+        local.save_atomic(&paths.bookmarks_file()).unwrap();
+        provider.works.splice(0..0, (201..=215).rev().chain([150]));
+        let sync = async || {
+            latest_bookmarks(&paths, false, &cancel, |_| {}, async |c| provider.page(c)).await
+        };
+        assert_eq!(sync().await, Ok(1));
+        assert_eq!(ids(), provider.works);
+
+        // A reset library is imported again in full.
+        std::fs::remove_dir_all(paths.bookmarks_file().with_extension("store")).unwrap();
+        let _ = std::fs::remove_file(paths.bookmarks_file());
+        assert_eq!(sync().await, Ok(provider.works.len()));
+        assert_eq!(ids(), provider.works);
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_catch_up_leaves_no_gap() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::rooted(dir.path().to_owned());
+        let cancel = AtomicBool::new(false);
+        let mut provider = Provider {
+            works: (1..=20).rev().collect(),
+            requests: Default::default(),
+        };
+        latest_bookmarks(&paths, true, &cancel, |_| {}, async |c| provider.page(c))
+            .await
+            .unwrap();
+        provider.works.splice(0..0, (21..=60).rev());
+        let first = latest_bookmarks(
+            &paths,
+            true,
+            &cancel,
+            |_| {},
+            async |c| {
+                cancel.store(true, Ordering::Relaxed);
+                provider.page(c)
+            },
+        )
+        .await;
+        assert_eq!(first, Ok(10));
+        cancel.store(false, Ordering::Relaxed);
+        let rest =
+            latest_bookmarks(&paths, true, &cancel, |_| {}, async |c| provider.page(c)).await;
+        assert_eq!(rest, Ok(30));
+        let library = io::library::BookmarkLibrary::try_load(&paths.bookmarks_file()).unwrap();
+        let ids: Vec<_> = library.illusts.iter().map(|w| w.id).collect();
+        assert_eq!(ids, provider.works);
     }
 }

@@ -3,11 +3,13 @@
 //! Application logic must not contain `cfg(target_os)` blocks; differences
 //! between operating systems belong here (or in `io::paths`).
 
+pub mod clipboard;
 pub mod fonts;
 pub mod fs;
 pub mod inference;
 pub mod memory;
 pub mod shortcuts;
+pub mod update;
 
 pub use fs::replace_file;
 pub use memory::{memory_stats, MemoryStats};

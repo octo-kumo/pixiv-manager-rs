@@ -124,12 +124,6 @@ impl Library {
     }
 
     fn first_screen(paths: &AppPaths, settings: &Settings, bookmarks: &BookmarkLibrary) -> Self {
-        let mut recent: Vec<_> = bookmarks.illusts.iter().enumerate().collect();
-        if recent.len() > 96 {
-            recent.select_nth_unstable_by_key(96, |(n, w)| (std::cmp::Reverse(w.create_date), *n));
-            recent.truncate(96);
-        }
-        recent.sort_by_key(|(n, w)| (std::cmp::Reverse(w.create_date), *n));
         let mut data = Self {
             settings: settings.clone(),
             ..Self::default()
@@ -138,7 +132,8 @@ impl Library {
             .gallery_path
             .clone()
             .unwrap_or_else(core::default_gallery_dir);
-        let works = recent.into_iter().map(|(_, w)| w.clone()).collect();
+        // The library is stored most recently bookmarked first.
+        let works = bookmarks.illusts.iter().take(96).cloned().collect();
         data.catalog = Catalog::new(works, vec![], &data.index);
         let cache = paths.image_cache_dir();
         for doc in &data.catalog.documents {
@@ -239,6 +234,20 @@ impl Library {
             migration: String::new(),
         })
     }
+    /// Bookmarks with at least one original absent from the artwork folder,
+    /// most recently bookmarked first.
+    pub fn missing_bookmarks(&self) -> impl Iterator<Item = &pixivj_rs::model::Illustration> {
+        self.catalog
+            .documents
+            .iter()
+            .filter(|doc| doc.bookmarked)
+            .map(|doc| &doc.work)
+            .filter(|work| {
+                let saved = self.files.get(&work.id).map_or(0, |pages| pages.len());
+                saved == 0 || saved < core::collect_download_urls(work).len()
+            })
+    }
+
     pub fn extract_palettes(
         &self,
         cancel: &std::sync::atomic::AtomicBool,
@@ -323,7 +332,7 @@ mod tests {
             ..Default::default()
         };
         let mut bookmarks = BookmarkLibrary::default();
-        bookmarks.merge((1..=120).map(crate::test_util::mock_illust).collect());
+        bookmarks.merge((1..=120).rev().map(crate::test_util::mock_illust).collect());
         let dir = core::download_dir(root.path(), 120, "");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(core::image_filename(120, 0, 1, "png"));

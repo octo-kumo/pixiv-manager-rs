@@ -472,7 +472,7 @@ impl Desktop {
                             .filter(|w| media::is_bilibili(w.id) && w.bookmarked())
                             .cloned()
                             .collect();
-                        if !library.merge(liked).is_empty() {
+                        if library.prepend(liked) > 0 {
                             library.save_atomic(&path)?;
                             Arc::new(Library::reload()?)
                         } else {
@@ -905,6 +905,23 @@ impl Desktop {
         cx.notify()
     }
 
+    /// Download one hit for another feature (e.g. copying). Unlike
+    /// [`Self::action`], an in-flight like or bookmark does not block it.
+    pub(super) fn download_quietly(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(hit) = self.hits.get(i) else { return };
+        let id = hit.key.id;
+        if self.downloaded(id) || self.browser.busy(id) {
+            return;
+        }
+        let work = Arc::new(self.library.catalog.documents[hit.row].work.clone());
+        self.browser.enqueue(SaveRequest {
+            work,
+            page: hit.key.page,
+            action: Action::Download,
+        });
+        self.save_next(cx);
+    }
+
     pub(super) fn files(&self, id: u64) -> Option<&BTreeMap<usize, std::path::PathBuf>> {
         self.browser
             .downloads
@@ -1006,10 +1023,16 @@ impl Desktop {
                         }
                         match action {
                             Action::Download => {
+                                // Rerun transforms only if this download supplied a
+                                // missing piece. Resetting a finished rotation or
+                                // merge would flash the untransformed page.
+                                let missing = this.viewer.is_some_and(|(i, _)| {
+                                    this.hits[i].key.id == id && !this.pieces_available(i)
+                                });
                                 this.browser.downloads.insert(id, pages);
                                 this.browser.index_pending = true;
                                 this.gallery.retry_missing();
-                                if this.viewer.is_some_and(|(i, _)| this.hits[i].key.id == id) {
+                                if missing {
                                     this.apply_transform(None, cx);
                                 }
                             }
@@ -1030,6 +1053,9 @@ impl Desktop {
                             this.notice = e;
                         }
                     }
+                }
+                if download {
+                    this.finish_copy();
                 }
                 this.save_next(cx);
                 cx.notify()

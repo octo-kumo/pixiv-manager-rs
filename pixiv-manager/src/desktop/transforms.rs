@@ -61,6 +61,14 @@ impl Source {
 }
 
 impl Desktop {
+    /// Whether every page of the open post can feed a transform already.
+    pub(super) fn pieces_available(&self, i: usize) -> bool {
+        let id = self.hits[i].key.id;
+        self.page_list(i)
+            .iter()
+            .all(|&p| self.transform_source(id, p).is_some())
+    }
+
     fn transform_source(&self, id: u64, page: usize) -> Option<Source> {
         if let Some(file) = self.files(id).and_then(|f| f.get(&page)) {
             return Some(Source::Local(file.clone()));

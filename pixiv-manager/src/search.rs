@@ -561,8 +561,8 @@ impl SearchPlan {
         Ok(plan)
     }
 
-    /// Apply the collection order only when the query has no explicit sort.
-    pub fn newest_first(mut self) -> Self {
+    /// Apply the bookmark order only when the query has no explicit sort.
+    pub fn recently_bookmarked(mut self) -> Self {
         if !self
             .metadata
             .tokens
@@ -570,8 +570,8 @@ impl SearchPlan {
             .any(|t| matches!(t.kind, Kind::Order(..)))
         {
             self.metadata.tokens.push(query::Token {
-                raw: "order:date".into(),
-                kind: Kind::Order(SortKey::Date, SortDirection::Down),
+                raw: "order:added".into(),
+                kind: Kind::Order(SortKey::Added, SortDirection::Down),
             });
         }
         self
@@ -850,10 +850,11 @@ impl SearchPlan {
                     let value = |work| {
                         key.extract_value(work, sort.color, sort.color_level, &catalog.palettes)
                     };
-                    let cmp = if *key == SortKey::Id {
-                        x.id.cmp(&y.id)
-                    } else {
-                        value(x).total_cmp(&value(y))
+                    let cmp = match key {
+                        SortKey::Id => x.id.cmp(&y.id),
+                        // Bookmarks lead the catalog, most recently added first.
+                        SortKey::Added => b.row.cmp(&a.row),
+                        _ => value(x).total_cmp(&value(y)),
                     };
                     if !cmp.is_eq() {
                         return if *dir == SortDirection::Down {
@@ -950,6 +951,40 @@ mod tests {
         assert_eq!(run(Scope::Bookmarks, "~#hat ~#blue_hair").len(), 1);
         assert_eq!(run(Scope::Bookmarks, "-#blue_hair #hat")[0].key.page, 0);
         assert_eq!(catalog.suggestions("鳥 -#blu", 9)[0].0, "-#blue_hair");
+    }
+
+    #[test]
+    fn added_order_follows_the_bookmark_library_not_artwork_dates() {
+        // Library order is most recently bookmarked first; dates disagree.
+        let works: Vec<_> = [(3, 1), (1, 3), (2, 2)]
+            .into_iter()
+            .map(|(id, day)| {
+                let mut work = mock_illust(id);
+                work.create_date = chrono::DateTime::from_timestamp(day * 86_400, 0);
+                work
+            })
+            .collect();
+        let catalog = Catalog::new(works, vec![mock_illust(9)], &Index::default());
+        let ids = |text, scope| {
+            SearchPlan::compile(
+                text,
+                SearchSpec {
+                    scope,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .recently_bookmarked()
+            .execute(&catalog, &Index::default(), &Results::default(), || false)
+            .into_iter()
+            .map(|h| h.key.id)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("", Scope::Bookmarks), [3, 1, 2]);
+        assert_eq!(ids("order:date", Scope::Bookmarks), [1, 2, 3]);
+        assert_eq!(ids("order:bookmarked_asc", Scope::Bookmarks), [2, 1, 3]);
+        // Works outside the library rank as the oldest.
+        assert_eq!(ids("order:added", Scope::Combined), [3, 1, 2, 9]);
     }
 
     #[test]

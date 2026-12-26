@@ -20,10 +20,6 @@ runs:
       run: |
         cmake --version
         nasm -v
-    - name: Ensure Metal compiler is available
-      if: runner.os == 'macOS'
-      shell: bash
-      run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
     - uses: Swatinem/rust-cache@v2
       with:
         save-if: ${{ github.ref == 'refs/heads/master' }}

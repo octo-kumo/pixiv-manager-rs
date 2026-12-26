@@ -1,9 +1,11 @@
-use crate::onboarding_server;
+use crate::{
+    app::state::Settings,
+    onboarding_server::{self, extract_oauth_code, PIXIV_CALLBACK_URL},
+};
 use pixivj_rs::auth::{Credential, PixivOAuthClient};
 use pixivj_rs::error::PixivError;
 use pixivj_rs::model::GrantType;
 use std::sync::Arc;
-const PIXIV_CALLBACK_URL: &str = "https://app-api.pixiv.net/web/v1/users/auth/pixiv/callback";
 
 pub(crate) fn login_challenge() -> (String, String) {
     let (code_verifier, code_challenge) = generate_pkce();
@@ -14,12 +16,12 @@ pub(crate) fn login_challenge() -> (String, String) {
     (code_verifier, login_url)
 }
 
-/// A single PKCE exchange for the desktop. The verifier and response stay
-/// inside the worker, never in a view, settings draft or log message.
+/// Complete a PKCE exchange and return the saved settings so the desktop can
+/// update its account state without rereading the config.
 pub async fn sign_in(
     cancel: Arc<std::sync::atomic::AtomicBool>,
     open: impl FnOnce(String) -> bool,
-) -> Result<(), String> {
+) -> Result<Settings, String> {
     use std::sync::atomic::Ordering;
     use std::sync::mpsc::TryRecvError;
     crate::io::config::try_load_config()?;
@@ -50,8 +52,7 @@ pub async fn sign_in(
         None => validate_or_exchange(input, verifier).await,
     }
     .map_err(|_| "Pixiv could not verify the sign-in. Try again with a fresh login link")?;
-    crate::io::config::update_config(|s| s.refresh_token = Some(token))?;
-    Ok(())
+    crate::io::config::update_config(|s| s.refresh_token = Some(token))
 }
 
 /// Generate a PKCE code_verifier and its S256 code_challenge (RFC 7636).
@@ -66,19 +67,6 @@ pub(crate) fn generate_pkce() -> (String, String) {
     let verifier = URL_SAFE_NO_PAD.encode(bytes);
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     (verifier, challenge)
-}
-
-/// Extract the `code` query parameter from a pasted Pixiv OAuth callback URL.
-/// Handles both the HTTPS callback (`.../users/auth/pixiv/callback?code=...`)
-/// and the mobile-app deep link (`pixiv://account/login?code=...`).
-/// Returns `None` if the input isn't a callback URL.
-pub(crate) fn extract_oauth_code(input: &str) -> Option<String> {
-    let input = input.trim().split('#').next()?;
-    let (_, query) = input.split_once('?')?;
-    query.split('&').find_map(|pair| {
-        let (key, value) = pair.split_once('=')?;
-        (key == "code" && !value.is_empty()).then(|| value.to_string())
-    })
 }
 
 /// Exchange a PKCE auth code for a refresh token (authorization_code grant).
@@ -156,6 +144,10 @@ mod tests {
         let reversed =
             "https://app-api.pixiv.net/web/v1/users/auth/pixiv/callback?code=xyz&state=abc";
         assert_eq!(extract_oauth_code(reversed).as_deref(), Some("xyz"));
+        assert_eq!(
+            extract_oauth_code("pixiv://account/login?code=a%2Bb%3D").as_deref(),
+            Some("a+b=")
+        );
 
         // The current mobile-app flow uses a pixiv:// deep-link callback.
         let deep_link = "pixiv://account/login?code=deep_code_1&via=login";
@@ -174,6 +166,7 @@ mod tests {
     fn extract_oauth_code_rejects_non_urls_and_other_urls() {
         // A bare refresh token has no "code=" parameter.
         assert_eq!(extract_oauth_code("my_refresh_token_123"), None);
+        assert_eq!(extract_oauth_code("https://example.com/?code=xyz"), None);
         // A URL without a query string.
         assert_eq!(
             extract_oauth_code("https://www.pixiv.net/en/artworks/12345"),

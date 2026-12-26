@@ -130,6 +130,9 @@ pub(crate) struct IllustDownloader {
     page_start: std::time::Instant,
     /// Bytes received on the current page (for speed).
     page_bytes: u64,
+    /// Originals the viewer already fetched. A hit saves the page without
+    /// another CDN transfer.
+    cache: Option<std::sync::Arc<crate::image::cache::ImageCache>>,
 }
 
 enum DownloadPagePhase {
@@ -160,6 +163,57 @@ impl IllustDownloader {
             done: false,
             page_start: std::time::Instant::now(),
             page_bytes: 0,
+            cache: None,
+        }
+    }
+
+    pub(crate) fn with_cache(
+        mut self,
+        cache: std::sync::Arc<crate::image::cache::ImageCache>,
+    ) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+
+    /// Write one finished page atomically so a crash can never leave a
+    /// truncated image that the "already downloaded" check would accept.
+    async fn save_page(&mut self, bytes: Vec<u8>, total_pages: f32) -> Transfer {
+        let ext = self
+            .urls
+            .get(self.index)
+            .map(|u| crate::core::file_extension(u))
+            .unwrap_or("jpg");
+        let filename = crate::core::image_filename(self.id, self.index, self.urls.len(), ext);
+        let path = self.gallery_dir.join(&filename);
+        let path_for_fs = path.clone();
+        match tokio::task::spawn_blocking(move || crate::io::write_atomic(&path_for_fs, &bytes))
+            .await
+        {
+            Ok(Ok(())) => {
+                log::info!("[download] Saved {:?}", path);
+                self.index += 1;
+                let overall = self.index as f32 / total_pages;
+                let elapsed = self.page_start.elapsed().as_secs_f64().max(0.001);
+                let speed = self.page_bytes as f64 / elapsed;
+                Transfer::DownloadProgress(self.id, overall, speed)
+            }
+            Ok(Err(e)) => {
+                self.done = true;
+                Transfer::DownloadCompleted(
+                    self.id,
+                    Err(PixivError::HttpStatus(
+                        0,
+                        format!("write {:?}: {}", path, e),
+                    )),
+                )
+            }
+            Err(e) => {
+                self.done = true;
+                Transfer::DownloadCompleted(
+                    self.id,
+                    Err(PixivError::HttpStatus(0, format!("write join: {}", e))),
+                )
+            }
         }
     }
 
@@ -228,6 +282,23 @@ impl IllustDownloader {
                 return Some(Transfer::DownloadCompleted(self.id, Ok(())));
             }
             let url = self.urls[self.index].clone();
+            self.page_start = std::time::Instant::now();
+            self.page_bytes = 0;
+            if let Some(cache) = self.cache.clone() {
+                let key = url.clone();
+                let hit = tokio::task::spawn_blocking(move || cache.get_shared(&key))
+                    .await
+                    .ok()
+                    .flatten();
+                if let Some(bytes) = hit {
+                    log::info!(
+                        "[download] {} p{} reused cached original",
+                        self.id,
+                        self.index
+                    );
+                    return Some(self.save_page(bytes.to_vec(), total_pages).await);
+                }
+            }
             let mut resp = match self.origin.fetch_page(&self.fetcher, &url).await {
                 Ok(r) => r,
                 Err(e) => {
@@ -356,61 +427,7 @@ impl IllustDownloader {
                 Outcome::Finished(result) => {
                     self.phase = None;
                     match result {
-                        Ok(bytes) => {
-                            let ext = self
-                                .urls
-                                .get(self.index)
-                                .map(|u| crate::core::file_extension(u))
-                                .unwrap_or("jpg");
-                            let filename = crate::core::image_filename(
-                                self.id,
-                                self.index,
-                                self.urls.len(),
-                                ext,
-                            );
-                            let path = self.gallery_dir.join(&filename);
-                            let path_for_fs = path.clone();
-                            // Atomic so a crash/power loss can never leave a
-                            // truncated image that the "already downloaded"
-                            // check would then treat as complete.
-                            match tokio::task::spawn_blocking(move || {
-                                crate::io::write_atomic(&path_for_fs, &bytes)
-                            })
-                            .await
-                            {
-                                Ok(Ok(())) => {
-                                    log::info!("[download] Saved {:?}", path);
-                                    self.index += 1;
-                                    let overall = self.index as f32 / total_pages;
-                                    let elapsed =
-                                        self.page_start.elapsed().as_secs_f64().max(0.001);
-                                    let speed = self.page_bytes as f64 / elapsed;
-                                    return Some(Transfer::DownloadProgress(
-                                        self.id, overall, speed,
-                                    ));
-                                }
-                                Ok(Err(e)) => {
-                                    self.done = true;
-                                    return Some(Transfer::DownloadCompleted(
-                                        self.id,
-                                        Err(PixivError::HttpStatus(
-                                            0,
-                                            format!("write {:?}: {}", path, e),
-                                        )),
-                                    ));
-                                }
-                                Err(e) => {
-                                    self.done = true;
-                                    return Some(Transfer::DownloadCompleted(
-                                        self.id,
-                                        Err(PixivError::HttpStatus(
-                                            0,
-                                            format!("write join: {}", e),
-                                        )),
-                                    ));
-                                }
-                            }
-                        }
+                        Ok(bytes) => return Some(self.save_page(bytes, total_pages).await),
                         Err(e) => {
                             self.done = true;
                             return Some(Transfer::DownloadCompleted(self.id, Err(e)));
@@ -425,4 +442,48 @@ pub(crate) enum Outcome<T> {
     Progress(f32),
     Continue,
     Finished(Result<T, PixivError>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn download_reuses_an_original_the_viewer_already_cached() {
+        let gallery = tempfile::tempdir().unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(3, 5)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let bytes = png.into_inner();
+        // An unroutable host: any network fetch fails the download.
+        let url = "https://cached-original.invalid/img/1_p0.png";
+        let mut work = crate::test_util::mock_illust(1);
+        work.meta_pages.clear();
+        work.meta_single_page = Some(MetaSinglePage {
+            original_image_url: Some(url.into()),
+        });
+        let cache = std::sync::Arc::new(crate::image::cache::ImageCache::default());
+        cache.insert(url, bytes.clone());
+        let mut task = IllustDownloader::new(
+            DownloadOrigin::Twitter {
+                client: None,
+                seed: Some(work),
+            },
+            Default::default(),
+            1,
+            gallery.path().to_owned(),
+        )
+        .with_cache(cache);
+        let result = loop {
+            match task.next().await.expect("download ends with a result") {
+                Transfer::DownloadCompleted(_, result) => break result,
+                Transfer::DownloadProgress(..) => {}
+            }
+        };
+        result.unwrap();
+        let dir = crate::core::migrate_download_dir(gallery.path(), 1).unwrap();
+        let pages = crate::core::download_pages(&dir, 1).unwrap();
+        assert_eq!(std::fs::read(&pages[&0]).unwrap(), bytes);
+    }
 }

@@ -10,6 +10,9 @@ use gpui_kit::component::{
 };
 use pixivj_rs::model::Author;
 
+// The bundled Lucide set has no filled heart. Same outline, filled.
+const HEART_FILL: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="black" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 9.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5c0 2.290-1.5 4-3 5.5l-5.492 5.313a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5"/></svg>"#;
+
 pub(super) fn glass(cx: &App) -> Div {
     row()
         .gap(px(2.))
@@ -232,8 +235,10 @@ impl Desktop {
             .rendered
             .clone()
             .map(ImageSource::from)
-            .or_else(|| local.map(ImageSource::from))
-            .or_else(|| self.browser.image.clone().map(ImageSource::from));
+            // A page downloaded while open (e.g. by liking it) keeps showing
+            // the decoded original instead of reloading the new file.
+            .or_else(|| self.browser.image.clone().map(ImageSource::from))
+            .or_else(|| local.map(ImageSource::from));
         let decoded = match source.as_ref() {
             Some(ImageSource::Resource(resource)) => self
                 .pages
@@ -500,10 +505,11 @@ impl Desktop {
                     .small()
                     .selected(marked)
                     .disabled(busy || downloading)
-                    .icon(if pixiv {
-                        IconName::Star
-                    } else {
-                        IconName::Heart
+                    .icon(match (pixiv, marked) {
+                        (true, true) => IconName::StarFill.into(),
+                        (true, false) => Icon::new(IconName::Star),
+                        (false, true) => Icon::default().data(HEART_FILL),
+                        (false, false) => Icon::new(IconName::Heart),
                     })
                     .label(
                         work.total_bookmarks

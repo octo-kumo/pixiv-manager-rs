@@ -31,18 +31,20 @@ platform-independent.
 - Never add browser cookie-database extraction or credential scraping; cookies
   stay user-exported files. Never log cookie or token contents. Keep the
   onboarding listener on `127.0.0.1`.
-- Changes to `src/io/`, `src/platform/` or paths must pass the Linux **and**
-  Windows test jobs.
+- CI has no Windows test job. Run the tests on Windows yourself after changing
+  `src/io/`, `src/platform/` or paths.
 
 ## Commands
 
-See `.github/workflows/ci.yml` for checks and `.github/workflows/release.yml` for packaging.
+`.github/workflows/ci.yml` runs the checks, builds the release binaries on
+`master` and publishes a release for a `v*` tag on `master`. The self-updater
+(`src/update.rs`) depends on the archive names and layouts it produces.
 
 ```bash
 cargo fmt --check                                  # Linux
 cargo clippy --workspace --locked -- -D warnings   # Linux
-cargo test --workspace --locked                    # Linux, plus Windows for platform and path changes
-cargo build --release --workspace --locked         # Linux, Windows, macOS
+cargo test --workspace --locked                    # Linux
+cargo build --release --workspace --locked         # Linux, Windows
 ```
 
 - Focused test: `cargo test -p pixiv-manager <name>`; integration target:

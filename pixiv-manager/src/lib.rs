@@ -19,6 +19,7 @@ pub mod profiling;
 pub mod search;
 pub mod source;
 pub mod twitter;
+pub mod update;
 pub mod viewer_tools;
 
 #[cfg(feature = "test-util")]

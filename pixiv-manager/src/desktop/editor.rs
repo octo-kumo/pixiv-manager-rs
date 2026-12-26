@@ -225,7 +225,7 @@ impl Desktop {
                 && value.trim().is_empty()
                 && !self.editor.relevance
             {
-                "Newest"
+                "Recently bookmarked"
             } else if self.browser.feed.is_some() && value.is_empty() {
                 "Feed order"
             } else {
@@ -384,6 +384,25 @@ impl Desktop {
                             .child(Icon::new(IconName::ChevronDown).size(px(12.)))
                     })
                     .on_click(open(Panel::Sort)),
+            )
+            .when(
+                self.browser.feed.is_none() && self.spec.scope == Scope::Bookmarks,
+                |d| {
+                    use gpui_kit::component::Disableable;
+                    d.child(
+                        Button::new("sync-bookmarks")
+                            .small()
+                            .ghost()
+                            .icon(IconName::RefreshCw)
+                            .when(width >= 640., |b| b.label("Sync"))
+                            .loading(self.manager.sync.running)
+                            .disabled(self.manager.cancel.is_some())
+                            .tooltip(
+                                "Sync Pixiv and Twitter bookmarks, then download missing images",
+                            )
+                            .on_click(cx.listener(|d, _, _, cx| d.sync_bookmarks(cx))),
+                    )
+                },
             )
             .when(
                 self.browser.load_all
@@ -970,6 +989,7 @@ impl Desktop {
         }
         for name in [
             "date",
+            "added",
             "bookmarks",
             "views",
             "bpv",
@@ -980,10 +1000,12 @@ impl Desktop {
             "hue",
             "color",
         ] {
-            if orders.iter().any(|v| v.split('_').next() == Some(name)) {
+            if orders.iter().any(|v| v.split('_').next() == Some(name))
+                || (name == "added" && self.spec.scope != Scope::Bookmarks)
+            {
                 continue;
             }
-            let selected = name == "date"
+            let selected = name == "added"
                 && self.spec.scope == Scope::Bookmarks
                 && tokens.is_empty()
                 && !self.editor.relevance;
@@ -1009,8 +1031,12 @@ fn sort_name(term: &str) -> &'static str {
     if term == "date_asc" {
         return "Oldest";
     }
+    if term == "added_asc" {
+        return "First bookmarked";
+    }
     match term.split('_').next().unwrap_or_default() {
         "date" => "Newest",
+        "added" => "Recently bookmarked",
         "bookmarks" => "Bookmarks",
         "views" => "Views",
         "bpv" => "Saves per view",

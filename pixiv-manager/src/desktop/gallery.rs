@@ -27,6 +27,9 @@ pub(super) struct Gallery {
     pub cursor: Option<usize>,
     pub keyboard_cursor: bool,
     pub selection: HashSet<u64>,
+    /// Selected works still downloading before one clipboard copy.
+    pub copy: Option<Vec<u64>>,
+    pub copy_status: String,
     pub menu: Option<(usize, Point<Pixels>)>,
     pub hits: u64,
     pub misses: u64,
@@ -47,6 +50,8 @@ impl Default for Gallery {
             cursor: None,
             keyboard_cursor: false,
             selection: Default::default(),
+            copy: None,
+            copy_status: String::new(),
             menu: None,
             hits: 0,
             misses: 0,
@@ -213,7 +218,14 @@ impl Desktop {
                 continue;
             }
             state.misses += 1;
-            let path = self.library.image(hit.key, false);
+            let path = self.library.image(hit.key, false).or_else(|| {
+                // Saved since the library was last scanned.
+                let pages = self.browser.downloads.get(&hit.key.id)?;
+                pages
+                    .get(&hit.key.page)
+                    .or_else(|| pages.values().next())
+                    .cloned()
+            });
             let url = if path.is_none() && self.browser.feed.is_some() {
                 thumbnail_source_url(work, 400, high)
             } else {
@@ -329,6 +341,7 @@ impl Desktop {
             }
             return;
         }
+        self.gallery.copy_status.clear();
         if mods.shift {
             let anchor = self.gallery.cursor.unwrap_or(i).min(self.hits.len() - 1);
             for hit in &self.hits[anchor.min(i)..=anchor.max(i)] {
@@ -347,6 +360,70 @@ impl Desktop {
         self.focus.focus(w, cx);
         cx.notify();
     }
+    /// Copy every page of the selected works as files. Works that are not
+    /// on disk yet are downloaded first; the copy happens once all settle.
+    pub(super) fn copy_selected(&mut self, cx: &mut Context<Self>) {
+        if self.gallery.copy.is_some() || self.gallery.selection.is_empty() {
+            return;
+        }
+        let mut ids = vec![];
+        for (i, hit) in self.hits.iter().enumerate() {
+            if self.gallery.selection.contains(&hit.key.id) {
+                ids.push((i, hit.key.id));
+            }
+        }
+        for &(i, _) in &ids {
+            self.download_quietly(i, cx);
+        }
+        self.gallery.copy = Some(ids.into_iter().map(|(_, id)| id).collect());
+        self.finish_copy();
+        cx.notify()
+    }
+
+    pub(super) fn finish_copy(&mut self) {
+        let Some(ids) = &self.gallery.copy else {
+            return;
+        };
+        let waiting = ids.iter().filter(|&&id| self.browser.busy(id)).count();
+        if waiting > 0 {
+            self.gallery.copy_status = format!(
+                "Downloading {waiting} artwork{} to copy…",
+                if waiting == 1 { "" } else { "s" }
+            );
+            return;
+        }
+        let ids = self.gallery.copy.take().unwrap_or_default();
+        let paths: Vec<_> = ids
+            .iter()
+            .filter_map(|&id| self.files(id))
+            .flat_map(|files| files.values())
+            .filter(|path| path.is_file())
+            .cloned()
+            .collect();
+        let missing = ids.iter().filter(|&&id| !self.downloaded(id)).count();
+        let status = match pixiv_manager::platform::clipboard::copy_files(&paths) {
+            Ok(()) => {
+                let mut status = format!(
+                    "Copied {} image{}",
+                    paths.len(),
+                    if paths.len() == 1 { "" } else { "s" }
+                );
+                if missing > 0 {
+                    status += &format!(" · {missing} could not be downloaded");
+                }
+                status
+            }
+            Err(_) if paths.is_empty() => "Could not download the selected artwork".into(),
+            Err(e) => e,
+        };
+        // The header that shows the status disappears with the selection.
+        if self.gallery.selection.is_empty() {
+            self.notice = status;
+        } else {
+            self.gallery.copy_status = status;
+        }
+    }
+
     pub(super) fn queue_selected(&mut self, cx: &mut Context<Self>) {
         let hits = self.hits.clone();
         let selected = self.gallery.selection.clone();

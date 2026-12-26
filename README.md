@@ -23,19 +23,21 @@ version to edit the same profile once imported.
 ## Supported platforms
 
 The target platforms are Linux and Windows x86-64. macOS on Apple Silicon
-is experimental. CI runs the full suite on Linux and adds Windows tests for
-changes to storage, platform code, shared paths or Windows build settings.
-After CI passes on `master`, the release workflow builds and checks the
-versioned binaries on all three platforms before publishing them.
+is experimental and has to be built from source. CI runs the full suite on
+Linux. Pushes to `master` also build the Linux and Windows release binaries,
+but no tests run on Windows.
 The [validation notes](docs/desktop.md#verification) describe what has been
 tested locally.
 
-Every GitHub release ships `pixiv-manager-VERSION-x86_64-linux.tar.gz`, a
-portable `pixiv-manager-VERSION-x86_64-windows.zip` and
-`pixiv-manager-VERSION-aarch64-macos.tar.gz` (GUI + CLI + README, no installer,
-unsigned). The macOS build is Apple Silicon only and, like macOS support
-itself, experimental. The Windows executables link the MSVC runtime statically,
-so no Visual C++ Redistributable is needed: extract the zip and run.
+Every GitHub release ships `pixiv-manager-VERSION-x86_64-linux.tar.gz` and a
+portable `pixiv-manager-VERSION-x86_64-windows.zip` (GUI + CLI + README, no
+installer, unsigned). The Windows executables link the MSVC runtime statically,
+so no Visual C++ Redistributable is needed: extract the zip and run. Installed
+release builds [update themselves](docs/desktop.md#updates).
+
+To publish a release, set the workspace version in `Cargo.toml`, merge it to
+`master` and push a matching tag, such as `v0.1.9`. CI rejects a tag that does
+not match the version or is not on `master`.
 
 ## Build & run
 

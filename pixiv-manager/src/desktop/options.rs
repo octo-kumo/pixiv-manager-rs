@@ -31,7 +31,7 @@ pub(super) const SECTIONS: &[(&str,IconName,&str)] = &[
     ("Models",IconName::Cpu,"installation packs haruka siglip onnx pixai ccip e5 runtime cuda device"),
     ("Storage",IconName::HardDrive,"cache memory budget recovery verify previews optimize"),
     ("Network",IconName::Globe,"proxy"),
-    ("Advanced",IconName::Settings2,"diagnostics profiling reset"),
+    ("Advanced",IconName::Settings2,"updates version release github diagnostics profiling reset"),
 ];
 
 pub(super) fn heading(text: &'static str, cx: &App) -> Div {
@@ -220,14 +220,9 @@ impl Desktop {
                 .background_executor()
                 .spawn(async move {
                     io::library::edit_queue(|q| match edit {
-                        QueueEdit::All => queue_works(
-                            q,
-                            data.catalog
-                                .documents
-                                .iter()
-                                .filter(|d| d.bookmarked && !data.files.contains_key(&d.work.id))
-                                .map(|d| d.work.id),
-                        ),
+                        QueueEdit::All => {
+                            queue_works(q, data.missing_bookmarks().map(|work| work.id))
+                        }
                         QueueEdit::Up(id) => {
                             q.move_up(id);
                         }
@@ -939,7 +934,9 @@ impl Desktop {
         let job = |label, action| self.job_button(label, action, cx);
 
         let body = div().flex().flex_col().flex_shrink_0().text_sm();
-        body.child(group("Diagnostics"))
+        body.child(group("Updates"))
+            .child(self.update_settings(cx))
+            .child(group("Diagnostics"))
             .child(
                 row()
                     .gap_2()

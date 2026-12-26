@@ -397,6 +397,7 @@ fn order(value: &str) -> Option<(SortKey, SortDirection)> {
         "bookmarks" | "favcount" | "favs" | "score" => SortKey::Bookmarks,
         "bpv" => SortKey::BookmarksPerView,
         "date" => SortKey::Date,
+        "added" | "bookmarked" | "saved" | "liked" => SortKey::Added,
         "id" => SortKey::Id,
         "sanity" => SortKey::Sanity,
         "pixels" | "size" => SortKey::Pixel,
@@ -449,6 +450,7 @@ const ORDER_VALUES: &[&str] = &[
     "bookmarks",
     "bpv",
     "date",
+    "added",
     "id",
     "pixels",
     "pages",
@@ -458,6 +460,7 @@ const ORDER_VALUES: &[&str] = &[
     "views_asc",
     "bookmarks_asc",
     "date_asc",
+    "added_asc",
     "id_asc",
 ];
 

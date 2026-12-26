@@ -155,7 +155,7 @@ impl BookmarkLibrary {
         blocks::save(path, self)
     }
 
-    /// Merge new illusts, deduplicated by id (newest-first order preserved).
+    /// Append new illusts, deduplicated by id, as the oldest entries.
     /// Returns the illusts that were actually new.
     pub fn merge(&mut self, new: Vec<Illustration>) -> Vec<Illustration> {
         let mut added = Vec::new();
@@ -166,6 +166,124 @@ impl BookmarkLibrary {
             }
         }
         added
+    }
+
+    /// Record works the user just bookmarked as the most recent entries.
+    /// Returns how many were new.
+    pub fn prepend(&mut self, works: Vec<Illustration>) -> usize {
+        let fresh: Vec<_> = works
+            .into_iter()
+            .filter(|w| self.ids.insert(w.id))
+            .collect();
+        let count = fresh.len();
+        self.illusts.splice(0..0, fresh);
+        count
+    }
+
+    /// Merge one page of a provider's bookmark list (newest first) and make
+    /// the library agree with the order the provider has reported so far.
+    /// Returns how many works were new. See [`Self::reconcile`].
+    pub fn sync_page(&mut self, walk: &mut SyncWalk, page: Vec<Illustration>) -> usize {
+        let page = walk.observe(page);
+        self.reconcile(walk, page)
+    }
+
+    /// Apply a page that `walk` has already observed. Already-known works are
+    /// redistributed over their own slots in provider order, so other
+    /// providers' entries keep their places. A new work goes directly after
+    /// the work the provider lists before it. Without one it is the newest
+    /// bookmark (`from_top`); on a walk resumed from a checkpoint it goes
+    /// before the first known work, else last. Safe to repeat on a freshly
+    /// loaded library after a concurrent write. Returns how many were new.
+    pub fn reconcile(&mut self, walk: &SyncWalk, page: Vec<Illustration>) -> usize {
+        use std::collections::HashMap;
+        enum Row {
+            Old(usize),
+            New(usize),
+        }
+        let mut fresh = HashMap::new();
+        let mut added = Vec::new();
+        for work in page {
+            if !self.ids.contains(&work.id) && !fresh.contains_key(&work.id) {
+                fresh.insert(work.id, added.len());
+                added.push(Some(work));
+            }
+        }
+        let count = fresh.len();
+        // Runs of new works, keyed by the known work the provider lists first.
+        let mut after: HashMap<Option<u64>, Vec<Row>> = HashMap::new();
+        let mut anchor = None;
+        let mut known = Vec::new();
+        for &id in &walk.order {
+            match fresh.remove(&id) {
+                Some(new) => after.entry(anchor).or_default().push(Row::New(new)),
+                // Skip works removed from the library since the walk saw them.
+                None if self.ids.contains(&id) => {
+                    anchor = Some(id);
+                    known.push(id);
+                }
+                None => {}
+            }
+        }
+        // Plan with indices; a library already in provider order is untouched.
+        let rank: HashMap<u64, usize> = known.iter().enumerate().map(|(r, &id)| (id, r)).collect();
+        let mut at = vec![None; known.len()];
+        let mut slots = Vec::with_capacity(self.illusts.len());
+        for (i, work) in self.illusts.iter().enumerate() {
+            match rank.get(&work.id) {
+                // A legacy duplicate keeps only its first copy.
+                Some(&r) if at[r].is_some() => {}
+                Some(&r) => {
+                    at[r] = Some(i);
+                    slots.push(None);
+                }
+                None => slots.push(Some(i)),
+            }
+        }
+        let mut plan = Vec::with_capacity(slots.len() + count);
+        let mut leading = after.remove(&None).unwrap_or_default();
+        if walk.from_top {
+            plan.append(&mut leading);
+        }
+        let mut next = known.iter().zip(at);
+        for slot in slots {
+            match slot {
+                Some(i) => plan.push(Row::Old(i)),
+                None => {
+                    let Some((&id, Some(i))) = next.next() else {
+                        continue;
+                    };
+                    // On a resumed walk, these precede the first known work.
+                    plan.append(&mut leading);
+                    plan.push(Row::Old(i));
+                    plan.extend(after.remove(&Some(id)).unwrap_or_default());
+                }
+            }
+        }
+        plan.append(&mut leading);
+        // Unreachable while `ids` mirrors `illusts`, but never drop new works.
+        plan.extend(after.into_values().flatten());
+        let unchanged = plan.len() == self.illusts.len()
+            && plan
+                .iter()
+                .enumerate()
+                .all(|(i, row)| matches!(row, Row::Old(j) if *j == i));
+        if unchanged {
+            return 0;
+        }
+        let mut old: Vec<_> = std::mem::take(&mut self.illusts)
+            .into_iter()
+            .map(Some)
+            .collect();
+        self.illusts = plan
+            .into_iter()
+            .filter_map(|row| match row {
+                Row::Old(i) => old[i].take(),
+                Row::New(i) => added[i].take(),
+            })
+            .collect();
+        self.ids = self.illusts.iter().map(|w| w.id).collect();
+        count
     }
 
     /// Whether every illust in `new` already exists (used to stop incremental
@@ -197,6 +315,40 @@ impl BookmarkLibrary {
         self.last_full_sync = Some(Utc::now());
         self.cursor = None;
         self.twitter_cursor = None;
+    }
+}
+
+/// The provider order observed by one sync run, newest bookmark first.
+#[derive(Debug, Default)]
+pub struct SyncWalk {
+    order: Vec<u64>,
+    seen: std::collections::HashSet<u64>,
+    /// The walk began at the provider's newest bookmark rather than at a
+    /// checkpoint left by an interrupted sync.
+    from_top: bool,
+}
+impl SyncWalk {
+    pub fn new(from_top: bool) -> Self {
+        Self {
+            from_top,
+            ..Self::default()
+        }
+    }
+
+    /// Record a provider page. Returns the works this walk had not seen;
+    /// pagination can repeat a work when the list shifts during a walk.
+    pub fn observe(&mut self, page: Vec<Illustration>) -> Vec<Illustration> {
+        let page: Vec<_> = page
+            .into_iter()
+            .filter(|w| self.seen.insert(w.id))
+            .collect();
+        self.order.extend(page.iter().map(|w| w.id));
+        page
+    }
+
+    /// The `n` newest works seen so far.
+    pub fn newest(&self, n: usize) -> &[u64] {
+        &self.order[..n.min(self.order.len())]
     }
 }
 
@@ -447,6 +599,78 @@ mod tests {
         assert_eq!(lib.illusts.len(), 3);
         assert!(lib.illusts.iter().any(|i| i.id == 1));
         assert!(lib.illusts.iter().any(|i| i.id == 3));
+    }
+
+    fn order(lib: &BookmarkLibrary) -> Vec<u64> {
+        lib.illusts.iter().map(|w| w.id).collect()
+    }
+    fn page(ids: &[u64]) -> Vec<Illustration> {
+        ids.iter().copied().map(illust).collect()
+    }
+
+    #[test]
+    fn app_bookmarks_are_the_newest() {
+        let mut lib = BookmarkLibrary::default();
+        lib.merge(page(&[1, 2]));
+        assert_eq!(lib.prepend(page(&[5, 1])), 1);
+        assert_eq!(order(&lib), [5, 1, 2]);
+        assert!(lib.contains(5));
+    }
+
+    #[test]
+    fn sync_places_site_bookmarks_by_provider_order() {
+        // 100+ are another provider's works; they keep their slots.
+        let mut lib = BookmarkLibrary::default();
+        lib.merge(page(&[3, 101, 2, 102, 1]));
+        let mut walk = SyncWalk::new(true);
+        // 9 was bookmarked on the site most recently, 8 between 3 and 2.
+        assert_eq!(lib.sync_page(&mut walk, page(&[9, 3, 8])), 2);
+        assert_eq!(order(&lib), [9, 3, 8, 101, 2, 102, 1]);
+        // A page repeating a shifted item changes nothing twice.
+        assert_eq!(lib.sync_page(&mut walk, page(&[8, 2, 1])), 0);
+        assert_eq!(order(&lib), [9, 3, 8, 101, 2, 102, 1]);
+    }
+
+    #[test]
+    fn reconcile_repeats_on_a_reloaded_library() {
+        let mut walk = SyncWalk::new(true);
+        let mut lib = BookmarkLibrary::default();
+        lib.merge(page(&[3, 2, 1]));
+        lib.sync_page(&mut walk, page(&[3, 2]));
+        // Another writer saved first: the app bookmarked 7 and removed 2.
+        let mut reloaded = lib.clone();
+        reloaded.prepend(page(&[7]));
+        reloaded.remove(2);
+        let latest = walk.observe(page(&[6, 1]));
+        assert_eq!(lib.reconcile(&walk, latest.clone()), 1);
+        assert_eq!(reloaded.reconcile(&walk, latest), 1);
+        assert_eq!(order(&reloaded), [7, 3, 6, 1]);
+    }
+
+    #[test]
+    fn sync_repairs_appended_legacy_order() {
+        // Earlier versions appended later bookmarks after the first sync.
+        let mut lib = BookmarkLibrary::default();
+        lib.merge(page(&[3, 2, 1, 101, 4, 5]));
+        let mut walk = SyncWalk::new(true);
+        for chunk in [&[5, 4][..], &[3, 2], &[1, 0]] {
+            lib.sync_page(&mut walk, page(chunk));
+        }
+        assert_eq!(order(&lib), [5, 4, 3, 101, 2, 1, 0]);
+        assert_eq!(lib.illusts.len(), lib.ids.len());
+    }
+
+    #[test]
+    fn resumed_sync_keeps_unanchored_bookmarks_in_provider_order() {
+        let mut lib = BookmarkLibrary::default();
+        lib.merge(page(&[9, 101, 8]));
+        let mut walk = SyncWalk::new(false);
+        lib.sync_page(&mut walk, page(&[4, 3, 8, 2]));
+        assert_eq!(order(&lib), [9, 101, 4, 3, 8, 2]);
+        let mut lib = BookmarkLibrary::default();
+        lib.merge(page(&[9]));
+        lib.sync_page(&mut SyncWalk::new(false), page(&[4, 3]));
+        assert_eq!(order(&lib), [9, 4, 3]);
     }
 
     #[test]

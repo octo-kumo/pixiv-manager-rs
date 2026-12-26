@@ -105,6 +105,11 @@ impl AppPaths {
         self.data_dir.join("models")
     }
 
+    /// Partial release downloads and the self-update lock.
+    pub fn update_dir(&self) -> PathBuf {
+        self.data_dir.join("update")
+    }
+
     pub fn intelligence_dir(&self) -> PathBuf {
         self.library_dir().join("local-search")
     }
@@ -116,6 +121,17 @@ impl AppPaths {
 
     pub fn bookmarks_file(&self) -> PathBuf {
         self.library_dir().join("bookmarks.json")
+    }
+
+    /// Providers whose bookmarks were once re-read to restore bookmark order.
+    pub fn bookmark_order_file(&self) -> PathBuf {
+        self.library_dir().join("bookmark_order.txt")
+    }
+
+    /// The newest bookmarks of one provider when its last sync began.
+    pub fn bookmark_head_file(&self, provider: &str) -> PathBuf {
+        self.library_dir()
+            .join(format!("bookmark_head_{provider}.json"))
     }
 
     pub fn download_queue_file(&self) -> PathBuf {
